@@ -29,9 +29,11 @@ jobs:
       - name: Build the image
         run: nix build .#dockerImage --print-out-paths
 
+  # This repository's default branch is `master`; publishing from a branch that
+  # does not exist would mean no package, so both spellings count.
   image:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
