@@ -1,0 +1,27 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# local databases
+*.db
+*.db-wal
+*.db-shm
+
+# frontend
+node_modules/
+frontend/dist/
+frontend/.astro/
+.astro/
+
+# nix
+result
+result-*
+
+# editors / os
+.DS_Store
+.env

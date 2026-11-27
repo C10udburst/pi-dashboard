@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pi-stats"
+version = "1.0.0"
+description = "Analytics dashboard for pi / omp agent session logs"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "apscheduler>=3.10",
+]
+
+[project.optional-dependencies]
+# Tokenizer refinement only: real totals come from the session logs themselves.
+tokens = ["tiktoken>=0.6"]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+pi-stats = "pi_stats.cli:main"
+
+[tool.setuptools]
+packages = ["pi_stats"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

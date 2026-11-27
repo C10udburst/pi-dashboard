@@ -1,0 +1,210 @@
+"""SQLite schema, connection helpers and low-level write utilities."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS parsed_files (
+    file_path          TEXT PRIMARY KEY,
+    source_root        TEXT NOT NULL,
+    agent_name         TEXT NOT NULL,
+    encoded_path       TEXT NOT NULL,
+    resolved_disk_path TEXT NOT NULL,
+    session_uuid       TEXT NOT NULL,
+    session_date       TEXT NOT NULL,
+    file_size          INTEGER NOT NULL DEFAULT 0,
+    file_mtime         REAL NOT NULL,
+    parsed_at          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_parsed_files_session ON parsed_files (session_uuid);
+CREATE INDEX IF NOT EXISTS idx_parsed_files_agent ON parsed_files (agent_name);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_uuid       TEXT PRIMARY KEY,
+    agent_name         TEXT NOT NULL,
+    source_root        TEXT NOT NULL,
+    encoded_path       TEXT NOT NULL,
+    resolved_disk_path TEXT NOT NULL,
+    llm_gateway        TEXT,
+    primary_model      TEXT,
+    title              TEXT,
+    started_at         TEXT,
+    ended_at           TEXT,
+    started_date       TEXT,
+    turn_count         INTEGER NOT NULL DEFAULT 0,
+    user_turn_count    INTEGER NOT NULL DEFAULT 0,
+    tool_call_count    INTEGER NOT NULL DEFAULT 0,
+    input_tokens       INTEGER NOT NULL DEFAULT 0,
+    output_tokens      INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens       INTEGER NOT NULL DEFAULT 0,
+    cost_usd           REAL NOT NULL DEFAULT 0,
+    first_file         TEXT,
+    updated_at         REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_date ON sessions (started_date);
+CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions (agent_name);
+CREATE INDEX IF NOT EXISTS idx_sessions_model ON sessions (primary_model);
+CREATE INDEX IF NOT EXISTS idx_sessions_path ON sessions (resolved_disk_path);
+
+CREATE TABLE IF NOT EXISTS events (
+    id                 INTEGER PRIMARY KEY,
+    session_uuid       TEXT NOT NULL REFERENCES sessions (session_uuid) ON DELETE CASCADE,
+    timestamp          TEXT NOT NULL,
+    date_bucket        TEXT NOT NULL,
+    event_type         TEXT NOT NULL,
+    role               TEXT,
+    model              TEXT,
+    llm_gateway        TEXT,
+    agent_name         TEXT NOT NULL,
+    resolved_disk_path TEXT NOT NULL,
+    input_tokens       INTEGER NOT NULL DEFAULT 0,
+    output_tokens      INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd           REAL NOT NULL DEFAULT 0,
+    tool_name          TEXT,
+    is_error           INTEGER,
+    args_chars         INTEGER NOT NULL DEFAULT 0,
+    result_chars       INTEGER NOT NULL DEFAULT 0,
+    duration_ms        INTEGER NOT NULL DEFAULT 0,
+    attributed_tokens  INTEGER NOT NULL DEFAULT 0,
+    attributed_cost_usd REAL NOT NULL DEFAULT 0,
+    cost_source        TEXT NOT NULL DEFAULT 'unknown'
+);
+CREATE INDEX IF NOT EXISTS idx_events_date ON events (date_bucket);
+CREATE INDEX IF NOT EXISTS idx_events_type_date ON events (event_type, date_bucket);
+CREATE INDEX IF NOT EXISTS idx_events_tool ON events (tool_name, date_bucket);
+CREATE INDEX IF NOT EXISTS idx_events_model ON events (model, date_bucket);
+CREATE INDEX IF NOT EXISTS idx_events_gateway ON events (llm_gateway, date_bucket);
+CREATE INDEX IF NOT EXISTS idx_events_agent ON events (agent_name, date_bucket);
+CREATE INDEX IF NOT EXISTS idx_events_path ON events (resolved_disk_path, date_bucket);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events (session_uuid);
+
+CREATE TABLE IF NOT EXISTS session_context_composition (
+    session_uuid        TEXT PRIMARY KEY REFERENCES sessions (session_uuid) ON DELETE CASCADE,
+    agent_name          TEXT NOT NULL,
+    model               TEXT,
+    llm_gateway         TEXT,
+    resolved_disk_path  TEXT NOT NULL,
+    session_date        TEXT,
+    max_context_limit   INTEGER,
+    peak_total_tokens   INTEGER NOT NULL DEFAULT 0,
+    peak_prompt_tokens  INTEGER NOT NULL DEFAULT 0,
+    avg_turn_tokens     INTEGER NOT NULL DEFAULT 0,
+    avg_prompt_tokens   INTEGER NOT NULL DEFAULT 0,
+    peak_system_prompt  INTEGER NOT NULL DEFAULT 0,
+    peak_agents_md      INTEGER NOT NULL DEFAULT 0,
+    peak_injected_context INTEGER NOT NULL DEFAULT 0,
+    peak_user_messages  INTEGER NOT NULL DEFAULT 0,
+    peak_agent_messages INTEGER NOT NULL DEFAULT 0,
+    peak_tool_calls     INTEGER NOT NULL DEFAULT 0,
+    peak_tool_outputs   INTEGER NOT NULL DEFAULT 0,
+    avg_system_prompt   INTEGER NOT NULL DEFAULT 0,
+    avg_agents_md       INTEGER NOT NULL DEFAULT 0,
+    avg_injected_context INTEGER NOT NULL DEFAULT 0,
+    avg_user_messages   INTEGER NOT NULL DEFAULT 0,
+    avg_agent_messages  INTEGER NOT NULL DEFAULT 0,
+    avg_tool_calls      INTEGER NOT NULL DEFAULT 0,
+    avg_tool_outputs    INTEGER NOT NULL DEFAULT 0,
+    peak_tool_outputs_json TEXT NOT NULL DEFAULT '{}',
+    avg_tool_outputs_json  TEXT NOT NULL DEFAULT '{}',
+    turns_with_usage    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ctx_agent ON session_context_composition (agent_name);
+CREATE INDEX IF NOT EXISTS idx_ctx_date ON session_context_composition (session_date);
+CREATE INDEX IF NOT EXISTS idx_ctx_path ON session_context_composition (resolved_disk_path);
+
+-- Pure price table: patterns may be exact model ids or fnmatch globs.
+CREATE TABLE IF NOT EXISTS model_pricing (
+    model_pattern           TEXT PRIMARY KEY,
+    input_cost_per_mtok     REAL NOT NULL,
+    output_cost_per_mtok    REAL NOT NULL,
+    cache_read_cost_per_mtok REAL NOT NULL,
+    cache_write_cost_per_mtok REAL NOT NULL,
+    priority                INTEGER NOT NULL DEFAULT 0,
+    note                    TEXT
+);
+
+-- Per-model metadata learned from the agents' own model catalogues.
+CREATE TABLE IF NOT EXISTS model_info (
+    model_id       TEXT PRIMARY KEY,
+    context_limit  INTEGER,
+    max_output     INTEGER,
+    display_name   TEXT,
+    gateway        TEXT,
+    note           TEXT,
+    updated_at     REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+    id          INTEGER PRIMARY KEY,
+    started_at  REAL NOT NULL,
+    finished_at REAL,
+    scanned     INTEGER NOT NULL DEFAULT 0,
+    ingested    INTEGER NOT NULL DEFAULT 0,
+    skipped     INTEGER NOT NULL DEFAULT 0,
+    removed     INTEGER NOT NULL DEFAULT 0,
+    errors      INTEGER NOT NULL DEFAULT 0,
+    detail      TEXT
+);
+"""
+
+CATEGORIES = (
+    "system_prompt",
+    "agents_md",
+    "injected_context",
+    "user_messages",
+    "agent_messages",
+    "tool_calls",
+    "tool_outputs",
+)
+
+
+def connect(db_path: Path | str) -> sqlite3.Connection:
+    """Open a WAL-mode connection tuned for a writer + many readers."""
+    path = Path(db_path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
+    conn.commit()
+
+
+def ensure_meta(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.commit()
+
+
+def bootstrap(db_path: Path | str) -> sqlite3.Connection:
+    conn = connect(db_path)
+    ensure_meta(conn)
+    init_db(conn)
+    return conn
+
+
+def json_dump(obj: object) -> str:
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True)
+
+
+def now() -> float:
+    return time.time()
