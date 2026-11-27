@@ -1,0 +1,8 @@
+---
+import App from '../layouts/App.astro';
+import { OverviewPage } from '../components/overview/OverviewPage';
+---
+
+<App title="Overview" active="/overview">
+  <OverviewPage client:load />
+</App>

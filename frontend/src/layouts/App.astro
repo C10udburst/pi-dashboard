@@ -1,0 +1,52 @@
+---
+import '../../globals.css';
+import '../styles/ui.css';
+import { NavBar } from '../components/nav/NavBar';
+import { StatusStrip } from '../components/nav/StatusStrip';
+import { FilterBar } from '../components/filters/FilterBar';
+
+const { title, active } = Astro.props as { title: string; active: string };
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark" data-scheme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="description" content="Local analytics for pi and omp agent session logs." />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23a4c2f4'/><rect x='3' y='9' width='2' height='4' fill='%231a1a1a'/><rect x='7' y='5' width='2' height='8' fill='%231a1a1a'/><rect x='11' y='7' width='2' height='6' fill='%231a1a1a'/></svg>"
+    />
+    <title>{title} · pi stats</title>
+    <!-- Applies the stored palette/filters before the islands hydrate. -->
+    <script>
+      import '../lib/client';
+    </script>
+  </head>
+  <body>
+    <div class="app">
+      <header class="chrome">
+        <nav class="nav" aria-label="sections">
+          <NavBar client:load active={active} />
+        </nav>
+        <FilterBar client:load />
+      </header>
+
+      <main class="workspace">
+        <slot />
+      </main>
+
+      <footer class="footer">
+        <StatusStrip client:load />
+      </footer>
+    </div>
+    <noscript>
+      <div class="empty">
+        This dashboard renders client-side; enable JavaScript or read the JSON API under
+        <code>/api/</code>.
+      </div>
+    </noscript>
+  </body>
+</html>

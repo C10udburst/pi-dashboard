@@ -1,0 +1,8 @@
+---
+import App from '../layouts/App.astro';
+import { DataTablePage } from '../components/table/DataTablePage';
+---
+
+<App title="Models" active="/models">
+  <DataTablePage client:load dimension="models" />
+</App>

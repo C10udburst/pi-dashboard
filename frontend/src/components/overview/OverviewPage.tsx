@@ -1,0 +1,66 @@
+import { useState } from 'preact/hooks';
+import { KpiStrip } from '../kpi/KpiStrip';
+import { MetricCard, type Bucket } from '../charts/MetricCard';
+import { PageControls } from '../PageControls';
+import type { ChartKind } from '../../lib/charts';
+
+/**
+ * Overview island: KPI strip over a grid of per-metric cards.  Each card fetches
+ * its own single-metric series, so the page paints progressively instead of
+ * waiting for one fat request.
+ */
+
+interface Spec {
+  metric: string;
+  label: string;
+  unit: string;
+  kind?: ChartKind;
+  height?: number;
+  groupable?: boolean;
+}
+
+const CARDS: Spec[] = [
+  { metric: 'tokens', label: 'Tokens', unit: 'tokens' },
+  { metric: 'cost', label: 'Cost', unit: 'usd', kind: 'line' },
+  { metric: 'input_tokens', label: 'Input tokens', unit: 'tokens', kind: 'bar' },
+  { metric: 'output_tokens', label: 'Output tokens', unit: 'tokens', kind: 'bar' },
+  { metric: 'cache_read_tokens', label: 'Cache read tokens', unit: 'tokens', kind: 'bar' },
+  { metric: 'cache_write_tokens', label: 'Cache write tokens', unit: 'tokens', kind: 'bar' },
+  { metric: 'cache_hit_rate', label: 'Cache hit rate', unit: 'percent', kind: 'line', groupable: false },
+  { metric: 'tool_calls', label: 'Tool calls', unit: 'count', kind: 'bar' },
+  { metric: 'tool_errors', label: 'Tool errors', unit: 'count', kind: 'bar' },
+  { metric: 'tool_error_rate', label: 'Tool error rate', unit: 'percent', kind: 'line', groupable: false },
+  { metric: 'tool_duration_avg', label: 'Tool duration (avg)', unit: 'ms', kind: 'line', groupable: false },
+  { metric: 'llm_duration_avg', label: 'LLM latency (avg)', unit: 'ms', kind: 'line', groupable: false },
+  { metric: 'messages', label: 'Messages', unit: 'count', kind: 'bar' },
+  { metric: 'user_messages', label: 'User turns', unit: 'count', kind: 'bar' },
+  { metric: 'sessions', label: 'Active sessions', unit: 'count', kind: 'bar', groupable: false },
+];
+
+export function OverviewPage() {
+  const [bucket, setBucket] = useState<Bucket>('day');
+  return (
+    <>
+      <KpiStrip />
+      <PageControls bucket={bucket} onBucket={setBucket}>
+        <span class="micro" title="each card asks for one metric; heatmaps always cover the full history">
+          cards query independently — split a card by model, gateway, tool, role, agent or project
+        </span>
+      </PageControls>
+      <div class="grid grid-2">
+        {CARDS.map((spec) => (
+          <MetricCard
+            key={spec.metric}
+            metric={spec.metric}
+            label={spec.label}
+            unit={spec.unit}
+            bucket={bucket}
+            initialKind={spec.kind}
+            groupable={spec.groupable}
+            height={spec.height ?? 200}
+          />
+        ))}
+      </div>
+    </>
+  );
+}

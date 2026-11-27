@@ -1,0 +1,8 @@
+---
+import App from '../layouts/App.astro';
+import { SessionsPage } from '../components/sessions/SessionsPage';
+---
+
+<App title="Sessions" active="/">
+  <SessionsPage client:load />
+</App>
