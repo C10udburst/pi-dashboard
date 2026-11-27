@@ -144,6 +144,12 @@ CREATE TABLE IF NOT EXISTS model_info (
     updated_at     REAL NOT NULL
 );
 
+-- Free-form keys: schema_version, gateway_labels, price catalog sync state.
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
     id          INTEGER PRIMARY KEY,
     started_at  REAL NOT NULL,

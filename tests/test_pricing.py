@@ -137,10 +137,11 @@ def test_local_models_json_contributes_limits_and_declared_costs(tmp_path):
 
     records, infos, labels, stats = collect([tmp_path / ".pi"])
 
-    assert {i.model_id for i in infos} == {"local-1", "local-2", "routed/x"}
-    assert {r.pattern for r in records} == {"local-2", "routed/x"}   # local-1 declares no cost
+    # litellm-models.json is extension output: no prices, no context windows.
+    assert {i.model_id for i in infos} == {"local-1", "local-2"}
+    assert {r.pattern for r in records} == {"local-2"}   # local-1 declares no cost
     assert labels == {"llm": "EVO-X2 LLM Gateway"}
-    assert stats["priced"] == 2
+    assert stats["priced"] == 1
     # secrets never travel anywhere
     from dataclasses import asdict
 

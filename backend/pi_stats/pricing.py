@@ -3,12 +3,15 @@
 Prices come from, in priority order:
 
 1. the gateway's own report (`usage.cost.total`), used verbatim at parse time;
-2. the agent's local config (`models.json`, `litellm-models.json`), i.e. what
-   the operator actually pays (0 for self-hosted weights, per-token rates for
+2. rates learned from the gateway's own `usage.cost` ratios, replayed onto
+   turns it never priced;
+3. the agent's own config (`models.json` only — extension-generated routings
+   such as `litellm-models.json` are deliberately ignored), i.e. what the
+   operator actually pays (0 for self-hosted weights, per-token rates for
    routed ones);
-3. live public catalogs (LiteLLM price list, OpenRouter model list) fetched by
+4. live public catalogs (LiteLLM price list, OpenRouter model list) fetched by
    `price_sources.py` and cached in `model_pricing`;
-4. nothing — an unpriced model costs 0 and its tokens land in "unpriced tokens"
+5. nothing — an unpriced model costs 0 and its tokens land in "unpriced tokens"
    so the UI can show cost coverage instead of a fabricated number.
 
 Context window limits come from `model_info`, learned from the same catalogues.
@@ -22,9 +25,10 @@ import time
 from dataclasses import dataclass
 
 PRIORITY_MANUAL = 100
+# pi's own `usage.cost` arithmetic: ground truth for what was actually billed,
+# so it outranks a config file that may lag a price change or a promotion.
+PRIORITY_LOG_DERIVED = 40
 PRIORITY_LOCAL_CONFIG = 30
-# pi's own `usage.cost` arithmetic: ground truth for what was actually billed.
-PRIORITY_LOG_DERIVED = 25
 PRIORITY_OPENROUTER = 20
 PRIORITY_LITELLM = 10
 

@@ -1,12 +1,16 @@
 """Learn model prices, context windows and gateway names from the agents' config.
 
-Reads (whitelisted fields only — API keys, base URLs and the rest are never
-touched):
+Only the agent's own configuration is trusted for statistics (whitelisted fields
+— API keys, base URLs and the rest are never touched):
 
-    {root}/{agent}/models.json            providers.{id}.name, models[].{id,name,
-                                          contextWindow,maxTokens,cost.*}
-    {root}/{agent}/litellm-models.json    models[].{id,name,contextWindow,
-                                          maxTokens,cost.*,provider}
+    {root}/{agent}/models.json    providers.{id}.name, models[].{id,name,
+                                  contextWindow,maxTokens,cost.*}
+
+`litellm-models.json` is *not* read: an extension generates it from whatever
+router it happens to front, so it drifts and says nothing about what the operator
+pays. Nothing in the cost or utilisation math may depend on it. Rates for those
+models come from the gateway's own `usage.cost` report (learned into
+`model_pricing` at `PRIORITY_LOG_DERIVED`) or from the public catalogues.
 
 Cost blocks are USD per million tokens (matches LiteLLM's convention), so a
 declared cost becomes a `model_pricing` row at `PRIORITY_LOCAL_CONFIG`; a model
@@ -27,23 +31,23 @@ from .pricing import (
     upsert_all,
 )
 
-MODEL_FILES = ("models.json", "litellm-models.json")
+MODEL_FILES = ("models.json",)
 META_GATEWAY_LABELS = "gateway_labels"
 
 
-def _iter_model_docs(roots: list[Path]):
+def _iter_model_docs(roots: list[Path], files: tuple[str, ...] = MODEL_FILES):
     """Yield (root_label, agent_name, path, parsed doc) for whitelisted configs."""
     for root in roots:
         if not root.is_dir():
             continue
         label = root.name if root.name.startswith(".") else str(root)
-        candidates: list[tuple[str, Path]] = [("agent", root / f) for f in MODEL_FILES]
+        candidates: list[tuple[str, Path]] = [("agent", root / f) for f in files]
         try:
             children = sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
         except OSError:
             children = []
         for child in children:
-            candidates.extend((child.name, child / f) for f in MODEL_FILES)
+            candidates.extend((child.name, child / f) for f in files)
         for agent, path in candidates:
             if not path.is_file():
                 continue
@@ -157,7 +161,7 @@ def _absorb(models: list, provider: str | None, source: str,
 
 
 def ingest_model_configs(conn: sqlite3.Connection, roots: list[Path]) -> dict:
-    """Upsert what the local catalogues declare. Returns stats."""
+    """Upsert what the agent configs declare. Returns stats."""
     records, infos, labels, stats = collect(roots)
     upsert_all(conn, records, infos)
     if labels:
