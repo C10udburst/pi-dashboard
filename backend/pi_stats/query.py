@@ -109,6 +109,9 @@ class Metric:
     unit: str = "count"  # count | tokens | usd | ms | percent
     denominator: str | None = None  # for percent metrics (SQL aggregate)
     groupable: bool = True
+    # ratios and averages cannot be summed: grouping them shows the top N groups
+    # on their own merits instead of folding the rest into a meaningless total
+    average: bool = False
     # Usage is logged per assistant turn but attributed to the tool calls it made;
     # when grouping by tool, the attributed columns are the only honest source.
     tool_expr: str | None = None
@@ -131,7 +134,8 @@ METRICS: dict[str, Metric] = {
         Metric("tool_calls", "Tool calls", "COUNT(*)", _TOOL),
         Metric("tool_errors", "Tool call errors", "COALESCE(SUM(e.is_error), 0)", _TOOL),
         Metric("tool_error_rate", "Tool error rate",
-               "COALESCE(SUM(e.is_error), 0)", _TOOL, "percent", "COUNT(*)"),
+               "COALESCE(SUM(e.is_error), 0)", _TOOL, "percent", "COUNT(*)",
+               average=True),
         Metric("messages", "Messages", "COUNT(*)", _MESSAGE),
         Metric("user_messages", "User messages", "COUNT(*)", f"{_MESSAGE} AND e.role = 'user'"),
         Metric("assistant_messages", "Assistant messages", "COUNT(*)", _ASSISTANT),
@@ -149,7 +153,8 @@ METRICS: dict[str, Metric] = {
                _MESSAGE, "tokens"),
         Metric("cache_hit_rate", "Cache hit rate", "COALESCE(SUM(e.cache_read_tokens), 0)",
                _MESSAGE, "percent",
-               "COALESCE(SUM(e.input_tokens + e.cache_read_tokens + e.cache_write_tokens), 0)"),
+               "COALESCE(SUM(e.input_tokens + e.cache_read_tokens + e.cache_write_tokens), 0)",
+               average=True),
         Metric("cost", "Cost", "COALESCE(SUM(e.cost_usd), 0)", _MESSAGE, "usd",
                tool_expr="COALESCE(SUM(e.attributed_cost_usd), 0)"),
         # Compaction summariser calls are stored as usage rows carrying role='compaction'
@@ -158,11 +163,11 @@ METRICS: dict[str, Metric] = {
         Metric("sessions", "Active sessions", "COUNT(DISTINCT e.session_uuid)", _ALL),
         Metric("tool_duration_avg", "Tool duration (avg)",
                "COALESCE(AVG(NULLIF(e.duration_ms, 0)), 0)", f"{_TOOL} AND e.duration_ms > 0", "ms",
-               groupable=False),
+               average=True),
         Metric("tool_duration_sum", "Tool time", "COALESCE(SUM(e.duration_ms), 0)", _TOOL, "ms"),
         Metric("llm_duration_avg", "LLM latency (avg)",
                "COALESCE(AVG(NULLIF(e.duration_ms, 0)), 0)",
-               f"{_ASSISTANT} AND e.duration_ms > 0", "ms", groupable=False),
+               f"{_ASSISTANT} AND e.duration_ms > 0", "ms", average=True),
         Metric("attributed_tokens", "Attributed tokens",
                "COALESCE(SUM(e.attributed_tokens), 0)", _TOOL, "tokens"),
         Metric("attributed_cost", "Attributed cost",
@@ -272,7 +277,7 @@ def timeseries(
         if unattributable:
             # Honest empty state instead of a chart full of zeros.
             out[key] = {"key": key, "label": metric.label, "unit": metric.unit,
-                        "group_by": group_by, "total": overall,
+                        "group_by": group_by, "total": overall, "omitted_groups": 0,
                         "note": unattributable, "series": []}
             continue
         if group_col is None or not metric.groupable:
@@ -291,6 +296,7 @@ def timeseries(
                 "unit": metric.unit,
                 "group_by": None if group_col is None or not metric.groupable else group_by,
                 "note": None,
+                "omitted_groups": 0,
                 "total": overall,
                 "series": [{"key": "all", "label": metric.label,
                             "total": series_total(metric, values, overall),
@@ -316,6 +322,11 @@ def timeseries(
         ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)
         keep = [k for k, _ in ranked[: max(top, 1)]]
         rest = [k for k, _ in ranked[max(top, 1):]]
+        hidden = list(rest)
+        # folding the tail of a ratio metric into one series would invent a
+        # number nobody measured, so averages just show the top groups
+        if metric.average:
+            rest = []
         series = [
             {"key": k, "label": k, "total": round(totals[k], 4),
              "data": [round(per_key[k].get(b, 0.0), 4) for b in axis]}
@@ -333,6 +344,7 @@ def timeseries(
             "group_by": group_by,
             "note": None,
             "total": overall,
+            "omitted_groups": len(hidden),
             "series": series,
         }
     return {"bucket": mode, "buckets": axis, "metrics": out}
@@ -348,23 +360,30 @@ def _metric_view(metric: Metric, group_by: str) -> tuple[str, str | None, str, s
     if group_by == "tool":
         if metric.tool_expr:
             return metric.tool_expr, metric.tool_denominator, _TOOL, None
-        if metric.condition != _TOOL:
+        if not _tool_scoped(metric):
             return metric.expr, metric.denominator, metric.condition, (
                 "this metric is logged per assistant turn and cannot be attributed "
                 "to a single tool")
     return metric.expr, metric.denominator, metric.condition, None
 
 
+def _tool_scoped(metric: Metric) -> bool:
+    """True when the metric's own rows are tool-call rows, or it has an
+    attributed expression: either way, splitting it by tool answers something."""
+    return bool(metric.tool_expr) or metric.condition == _TOOL or metric.condition.startswith(f"{_TOOL} AND")
+
+
 def metric_capability(metric: Metric) -> dict:
     """What the UI may offer for a metric: a split chip that would return nothing
     is worse than no chip at all."""
     return {"key": metric.key, "label": metric.label, "unit": metric.unit,
-            "groupable": metric.groupable, "tool_groupable": bool(metric.tool_expr)}
+            "groupable": metric.groupable, "tool_groupable": _tool_scoped(metric),
+            "average": metric.average}
 
 
 def series_total(metric: Metric, values: list[float], overall: float) -> float:
-    """Percent metrics aggregate as the overall ratio, not a sum of ratios."""
-    return overall if metric.unit == "percent" else round(sum(values), 4)
+    """Ratios aggregate as the overall ratio, not as a sum of per-bucket ratios."""
+    return overall if metric.average or metric.unit == "percent" else round(sum(values), 4)
 
 
 def _metric_value(metric: Metric, row) -> float:

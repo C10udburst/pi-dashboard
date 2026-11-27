@@ -302,3 +302,40 @@ def test_group_by_tool_says_when_a_metric_cannot_be_split(client):
 def test_compactions_are_counted(client):
     body = get_json(client, "/api/stats/timeseries", {"metrics": "compactions"})
     assert body["metrics"]["compactions"]["total"] == 1
+
+
+def test_rate_and_duration_metrics_split_by_tool(client):
+    body = get_json(client, "/api/stats/timeseries",
+                    {"metrics": "tool_error_rate,tool_duration_avg,tool_errors",
+                     "group_by": "tool"})
+    keys = {s["key"] for s in body["metrics"]["tool_errors"]["series"]}
+    assert {"bash", "read"} <= keys
+    # read is the failing tool, so its error rate must be the 100% series
+    rates = {s["key"]: s["total"] for s in body["metrics"]["tool_error_rate"]["series"]}
+    assert rates["read"] == 100.0 and rates["bash"] == 0.0
+    durations = {s["key"]: s["total"] for s in body["metrics"]["tool_duration_avg"]["series"]}
+    assert durations["bash"] == 12 and durations["read"] == 3
+
+
+def test_metric_capabilities_advertise_what_splits_are_possible(client):
+    caps = {m["key"]: m for m in get_json(client, "/api/filters")["metrics"]}
+    assert caps["tool_error_rate"]["tool_groupable"] is True      # rows are tool rows
+    assert caps["tool_duration_avg"]["tool_groupable"] is True
+    assert caps["tokens"]["tool_groupable"] is True               # attributed column
+    assert caps["input_tokens"]["tool_groupable"] is False        # per turn only
+    assert caps["tool_error_rate"]["average"] is True
+
+
+def test_averages_show_the_top_groups_without_folding_the_rest(client):
+    body = get_json(client, "/api/stats/timeseries",
+                    {"metrics": "tool_error_rate", "group_by": "tool", "top": "1"})
+    metric = body["metrics"]["tool_error_rate"]
+    assert len(metric["series"]) == 1
+    assert metric["omitted_groups"] == 1
+    assert all(s["key"] != "__other__" for s in metric["series"])
+
+    counted = get_json(client, "/api/stats/timeseries",
+                       {"metrics": "tool_calls", "group_by": "tool", "top": "1"})
+    folded = counted["metrics"]["tool_calls"]
+    assert folded["series"][-1]["key"] == "__other__"
+    assert folded["omitted_groups"] == 1

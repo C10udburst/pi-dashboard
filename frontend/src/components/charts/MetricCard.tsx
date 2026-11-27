@@ -91,9 +91,16 @@ export function MetricCard(props: {
       title={props.label}
       subtitle={
         block && (
-          <span class="num" title="total over the selected range">
-            {formatValue(block.total, block.unit)}
-          </span>
+          <>
+            <span class="num" title="total over the selected range">
+              {formatValue(block.total, block.unit)}
+            </span>
+            {block.omitted_groups > 0 && (
+              <span class="micro" title={`${block.omitted_groups} more groups are not plotted`}>
+                top {block.series.length} of {block.series.length + block.omitted_groups}
+              </span>
+            )}
+          </>
         )
       }
       tools={

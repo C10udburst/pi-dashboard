@@ -93,11 +93,16 @@ the above and are editable from the Pricing page.
 | `POST /api/sync` | rescan and ingest now |
 
 All read endpoints accept `start_date`, `end_date`, `agent`, `gateway`, `model`,
-`path`. `/api/filters` also lists each metric's capabilities
-(`groupable`, `tool_groupable`) so the UI never offers a split that would come
-back empty — tokens and cost can be attributed to a tool because the parser
-attributes each turn's usage to the calls it made, while a per-component counter
-such as input tokens cannot.
+`path`. `/api/filters` also lists each metric's capabilities so the UI never
+offers a split that would come back empty:
+
+* `tool_groupable` — true for metrics whose rows are tool rows (calls, errors,
+  error rate, durations) and for tokens/cost, which the parser attributes to the
+  calls a turn made; false for per-turn counters such as input tokens, which no
+  single tool owns;
+* `average` — ratios and means are plotted for the top groups only, because
+  folding the tail into one series would invent a ratio nobody measured. The card
+  says `top 10 of 34` when groups were left out.
 
 ## Configuration
 

@@ -22,6 +22,8 @@ export interface MetricMeta {
   groupable: boolean;
   /** usage is attributed per tool call only for these metrics */
   tool_groupable: boolean;
+  /** ratio or average: groups are shown on their own, never folded into a total */
+  average: boolean;
 }
 
 export interface FiltersPayload {
@@ -50,6 +52,8 @@ export interface MetricBlock {
   group_by: string | null;
   /** why a grouping came back empty, e.g. tokens cannot be split by role */
   note: string | null;
+  /** groups left out of the chart because only the top N are plotted */
+  omitted_groups: number;
   total: number;
   series: Series[];
 }
