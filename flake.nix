@@ -143,6 +143,23 @@
           };
         };
 
+        # Launcher for a desktop session: compiles nothing (the bundle is
+        # already built), serves API + UI, prints the URL and asks a
+        # Chromium-family browser for an --app= window.
+        gui = pkgs.writeShellApplication {
+          name = "pi-stats-gui";
+          runtimeInputs = [ backend pythonEnv ];
+          text = ''
+            export PI_STATS_STATIC_DIR="''${PI_STATS_STATIC_DIR:-${frontend}}"
+            exec ${backend}/bin/pi-stats-gui "$@"
+          '';
+          meta = {
+            description = "serve the pi / omp dashboard and open it in an app window";
+            mainProgram = "pi-stats-gui";
+            license = lib.licenses.mit;
+          };
+        };
+
         dockerImage = pkgs.dockerTools.buildLayeredImage {
           name = "ghcr.io/c10udburst/pi-stats";
           tag = version;
@@ -213,7 +230,7 @@
       in
       {
         packages = {
-          inherit frontend backend dockerImage;
+          inherit frontend backend dockerImage gui;
           pi-stats = pi-stats;
           default = pi-stats;
         };
@@ -221,6 +238,11 @@
         apps.default = {
           type = "app";
           program = "${pi-stats}/bin/${executableName}";
+        };
+
+        apps.gui = {
+          type = "app";
+          program = "${gui}/bin/pi-stats-gui";
         };
 
         devShells.default = devShell;
@@ -233,6 +255,14 @@
             cd src
             export HOME="$TMPDIR" PYTHONDONTWRITEBYTECODE=1
             pytest -q
+            touch "$out"
+          '';
+
+          # the launcher must stay usable headless: no browser, no display
+          gui = pkgs.runCommand "pi-stats-gui" { nativeBuildInputs = [ gui ]; } ''
+            pi-stats-gui --help | grep -q -- '--list-browsers'
+            pi-stats-gui --help | grep -q -- '--rebuild'
+            pi-stats-gui --list-browsers || true
             touch "$out"
           '';
 

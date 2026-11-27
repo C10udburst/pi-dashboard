@@ -22,6 +22,7 @@ dev = ["pytest>=8", "httpx>=0.27"]
 
 [project.scripts]
 pi-stats = "pi_stats.cli:main"
+pi-stats-gui = "pi_stats.gui:main"
 
 [tool.setuptools]
 packages = ["pi_stats"]
