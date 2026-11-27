@@ -14,10 +14,54 @@ a model with no known price costs `$0` and its tokens are reported as unpriced.
                             price catalogues (LiteLLM, OpenRouter)
 ```
 
+## Screens
+
+<table>
+  <tr>
+    <td><img src=".screenshots/overview.png" alt="Overview: KPI strip over per-metric cards" width="400"></td>
+    <td><img src=".screenshots/context.png" alt="Context composition as a category tree" width="400"></td>
+  </tr>
+  <tr>
+    <td><img src=".screenshots/tools-tree.png" alt="Tools tree view with MCP calls grouped under their server" width="400"></td>
+    <td><img src=".screenshots/pricing.png" alt="Price table showing where each rate came from" width="400"></td>
+  </tr>
+</table>
+
+Everything is read and rendered locally; the Projects and Sessions pages show
+your own working directories and session titles, and those never leave the
+machine — they are deliberately left out of the screenshots above.
+
+## Try it in one command
+
+```bash
+nix run github:C10udburst/pi-dashboard#gui     # serve, print the URL, open an app window
+python gui.py                                  # same, from a checkout (runs npm build once)
+```
+
+`pi-stats-gui` is the quick way to look at the dashboard: it serves whatever
+bundle is available (compiling one with `npm` when neither exists), starts the API
+and static server on one port, waits for the first ingest to finish, prints the
+address, and asks an installed Chromium-family browser (Chrome, Chromium, Brave,
+Edge, Vivaldi, Opera) for an `--app=<url>` window so it reads as a small desktop
+app instead of another tab. With no such browser it falls back to `xdg-open`, and
+the URL is always printed, so it is equally useful over SSH.
+
+```bash
+pi-stats-gui --list-browsers                   # what it found
+pi-stats-gui --no-browser --port 9000          # headless, print the URL only
+pi-stats-gui --profile /tmp/pi-stats-profile   # throwaway browser profile
+pi-stats-gui --rebuild --extra-agent ~/work/.pi
+```
+
+Any option it does not recognise is forwarded to the server, so
+`--port`, `--db-path`, `--extra-agent`, `--no-pricing-refresh` and friends all
+work here too.
+
 ## Run it
 
 ```bash
 nix run github:C10udburst/pi-dashboard                      # :8000, scans ~/.pi and ~/.omp
+nix run github:C10udburst/pi-dashboard#gui                   # same server + an app window
 nix run github:C10udburst/pi-dashboard -- --port 9000 --root ~/.pi --root ~/.omp
 docker run --rm -p 8000:8000 -v $HOME/.pi:/data/.pi:ro -v $HOME/.omp:/data/.omp:ro \
   -v pi-stats-db:/db ghcr.io/c10udburst/pi-stats:latest
@@ -139,6 +183,7 @@ zone) live in the settings modal and persist in `localStorage` only.
 | `packages.default` | `pi-stats` — the API plus the compiled Astro bundle |
 | `packages.frontend` | Astro build (`buildNpmPackage`, locked by `npmDepsHash`) |
 | `packages.backend` | Python package with the test suite as `checkPhase` |
+| `packages.gui` | `pi-stats-gui` — serve, print the URL, open an app window (`nix run .#gui`) |
 | `packages.dockerImage` | `ghcr.io/c10udburst/pi-stats:<version>`, runs as uid 65534 |
 | `devShells.default` | Python env + `nodejs_22`, `PYTHONPATH=backend` |
 | `checks.*` | frontend build, backend build+tests, standalone pytest, CLI smoke test |
@@ -159,6 +204,7 @@ services.pi-stats = {
 ## Layout
 
 ```
+gui.py             quick launcher: build, serve, print the URL, open an app window
 backend/pi_stats/
   discovery.py   find {root}/{agent}/sessions/{encoded-path}/*.jsonl, decode the path
   parser.py      one file → session, events, context replay, price samples
@@ -169,6 +215,7 @@ backend/pi_stats/
   query.py       metric registry, timeseries, dimension tables, composition, filters
   server.py      FastAPI app: /api/* and the static bundle on the same origin
   scheduler.py   APScheduler when present, a plain thread otherwise
+  gui.py         launcher behind `pi-stats-gui` (browser discovery, bundle build)
 frontend/src/
   layouts/App.astro        HTML shell + chrome islands
   components/**.tsx        Preact islands (filters, charts, tables, context, pricing, settings)

@@ -10,23 +10,15 @@ permissions:
   contents: read
   packages: write
 
-env:
-  CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      # No binary cache is configured: the flake is built from source, so the
+      # log stays free of "unable to download nix-cache-info" noise.
       - uses: DeterminateSystems/nix-installer-action@v16
-        with:
-          extra-conf: |
-            trusted-public-keys = cache.garbagecollector.pl:c10udburst-1=${{ secrets.CACHIX_PUBLIC_KEY }}
-            substituters = https://cache.nixos.org https://c10udburst.cachix.org
-
-      - uses: DeterminateSystems/magic-nix-cache-action@v9
-        if: env.CACHIX_AUTH_TOKEN != ''
 
       - name: Flake metadata
         run: nix flake check --no-build
@@ -44,8 +36,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@v16
-      - uses: DeterminateSystems/magic-nix-cache-action@v9
-        if: env.CACHIX_AUTH_TOKEN != ''
 
       - name: Build layer
         run: nix build .#dockerImage --print-out-paths --out-link result-image
