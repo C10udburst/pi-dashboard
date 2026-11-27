@@ -2,7 +2,7 @@ import { useState } from 'preact/hooks';
 import { api, type SessionRow } from '../../lib/api';
 import { toApiFilters } from '../../lib/filters';
 import { basename, fmtDateTime, fmtInt, formatValue, relTime, truncate } from '../../lib/format';
-import { useApi, useFilters } from '../../hooks';
+import { useApi, useFilters, usePrefs } from '../../hooks';
 import { useQueryKey } from '../../hooks/facets';
 import { Card, Empty, Pill, Segmented, Skeleton } from '../ui';
 import { EntityCell } from '../table/atoms';
@@ -16,7 +16,8 @@ const PAGES = [
 ];
 
 export function SessionsPage() {
-  const [size, setSize] = useState('50');
+  const { prefs } = usePrefs();
+  const [size, setSize] = useState(String(prefs.sessionsPerPage));
   const [offset, setOffset] = useState(0);
   const [query, setQuery] = useState('');
 
@@ -117,6 +118,11 @@ export function SessionsPage() {
   );
 }
 
+/** `pi/agent` vs `omp/…` reads at a glance without a legend. */
+function agentTone(label: string): 'accent' | 'default' {
+  return label.startsWith('omp') ? 'accent' : 'default';
+}
+
 function SessionRowView({ row }: { row: SessionRow }) {
   return (
     <tr>
@@ -124,8 +130,8 @@ function SessionRowView({ row }: { row: SessionRow }) {
         {relTime(row.started_at)}
       </td>
       <td>
-        <Pill tone={row.agent_name === 'omp' ? 'accent' : 'default'} title={`source root ${row.source_root}`}>
-          {row.agent_name}
+        <Pill tone={agentTone(row.agent_label)} title={`source root ${row.source_root}`}>
+          {row.agent_label}
         </Pill>
       </td>
       <td title={row.resolved_disk_path}>{truncate(basename(row.resolved_disk_path), 30)}</td>

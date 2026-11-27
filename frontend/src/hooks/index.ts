@@ -11,8 +11,20 @@ import {
 } from '../lib/filters';
 import { invalidateFacets, loadFacets } from '../lib/facets';
 import { currentTheme, isDark, onThemeChange } from '../lib/theme';
+import { getPrefs, resetPrefs, setPrefs, subscribePrefs, type Prefs } from '../lib/prefs';
 
 export const SYNCED_EVENT = 'pi-stats:synced';
+
+/** Live view of the persisted presentation preferences. */
+export function usePrefs(): {
+  prefs: Prefs;
+  set: (patch: Partial<Prefs>) => void;
+  reset: () => void;
+} {
+  const [prefs, setState] = useState<Prefs>(getPrefs);
+  useEffect(() => subscribePrefs(setState), []);
+  return { prefs, set: setPrefs, reset: resetPrefs };
+}
 
 export function setFilters(patch: Partial<FilterState>): void {
   commitFilters(patch);
@@ -20,7 +32,12 @@ export function setFilters(patch: Partial<FilterState>): void {
 
 export function useFilters(): FilterState {
   const [state, setState] = useState<FilterState>(getFilters);
-  useEffect(() => onChange(setState), []);
+  useEffect(() => {
+    // The server-rendered markup cannot know about the URL or localStorage, so it
+    // shows the default window; push the real state once before subscribing.
+    setState(getFilters());
+    return onChange(setState);
+  }, []);
   return state;
 }
 

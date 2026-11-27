@@ -3,7 +3,8 @@ import { api, type MetricBlock } from '../../lib/api';
 import { metricOption, type ChartKind } from '../../lib/charts';
 import { formatValue } from '../../lib/format';
 import { toApiFilters } from '../../lib/filters';
-import { useApi, useFilters, useTheme } from '../../hooks';
+import { useApi, useFilters, usePrefs, useTheme } from '../../hooks';
+import { metricMeta } from '../../lib/facets';
 import { useQueryKey } from '../../hooks/facets';
 import { Card, Empty, Segmented } from '../ui';
 import { EChart } from './EChart';
@@ -11,7 +12,7 @@ import { EChart } from './EChart';
 export type Bucket = 'day' | 'week' | 'month';
 
 const KINDS: { value: ChartKind; label: string; title: string }[] = [
-  { value: 'heatmap', label: 'heat', title: 'calendar heatmap (all history)' },
+  { value: 'heatmap', label: 'heat', title: 'calendar heatmap over the selected range' },
   { value: 'line', label: 'line', title: 'line over the selected range' },
   { value: 'bar', label: 'bar', title: 'stacked bars over the selected range' },
 ];
@@ -39,8 +40,16 @@ export function MetricCard(props: {
   height?: number;
   initialKind?: ChartKind;
 }) {
-  const [kind, setKind] = useState<ChartKind>(props.initialKind ?? 'heatmap');
+  const { prefs } = usePrefs();
+  const [kind, setKind] = useState<ChartKind>(props.initialKind ?? prefs.chartKind);
   const [group, setGroup] = useState('none');
+  // A calendar cell holds one summed value per day, so heat has nothing to split.
+  const onKind = (next: ChartKind) => {
+    setKind(next);
+    if (next === 'heatmap') setGroup('none');
+  };
+  const canSplit = props.groupable !== false && kind !== 'heatmap';
+  const changeGroup = (next: string) => setGroup(kind === 'heatmap' ? 'none' : next);
   const filters = useFilters();
   const apiFilters = toApiFilters(filters);
   const queryKey = useQueryKey();
@@ -66,8 +75,16 @@ export function MetricCard(props: {
     // theme is a dependency: the option carries literal palette colours
   }, [block, request.data?.buckets, kind, props.label, props.unit, filters.start, filters.end, theme]);
 
-  const split = group !== 'none';
-  const groups = props.groupable === false ? [GROUPS[0]] : GROUPS;
+  // Offer only splits this metric can actually answer: a chip that returns
+  // nothing is worse than no chip.
+  const meta = metricMeta(props.metric);
+  const offered = GROUPS.filter((option) => {
+    if (option.value === 'none') return true;
+    if (option.value === 'tool') return meta?.tool_groupable ?? false;
+    return meta ? meta.groupable : true;
+  });
+  const split = canSplit && group !== 'none';
+  const groups = canSplit ? offered : [GROUPS[0]];
 
   return (
     <Card
@@ -81,14 +98,17 @@ export function MetricCard(props: {
       }
       tools={
         <>
-          <Segmented options={KINDS} value={kind} onChange={setKind} ariaLabel="chart type" />
-          <Segmented options={groups} value={group} onChange={setGroup} ariaLabel="split series" />
+          <Segmented options={KINDS} value={kind} onChange={onKind} ariaLabel="chart type" />
+          <Segmented options={groups} value={canSplit ? group : 'none'} onChange={changeGroup}
+                     ariaLabel="split series" />
         </>
       }
       bodyClass={split ? '' : ''}
     >
       {request.error ? (
         <Empty>{request.error}</Empty>
+      ) : block?.note ? (
+        <Empty>{block.note}</Empty>
       ) : (
         <EChart option={option} height={props.height ?? 200} loading={request.loading} />
       )}

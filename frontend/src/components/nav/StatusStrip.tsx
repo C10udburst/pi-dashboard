@@ -2,12 +2,13 @@ import { useEffect, useState } from 'preact/hooks';
 import { api, type HealthPayload } from '../../lib/api';
 import { subscribeFacets } from '../../lib/facets';
 import { fmtInt } from '../../lib/format';
-import { useSynced } from '../../hooks';
+import { usePrefs, useSynced } from '../../hooks';
 import { Pill } from '../ui';
 
 /** Footer island: a live read of /api/health plus what the last ingest did. */
 export function StatusStrip() {
   const synced = useSynced();
+  const { prefs } = usePrefs();
   const [health, setHealth] = useState<HealthPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const bounds = useCatalogBounds();
@@ -22,9 +23,11 @@ export function StatusStrip() {
         })
         .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)));
     load();
-    const timer = window.setInterval(load, 30_000);
+    const seconds = prefs.healthPollSeconds;
+    if (!seconds) return;
+    const timer = window.setInterval(load, seconds * 1000);
     return () => window.clearInterval(timer);
-  }, [synced]);
+  }, [synced, prefs.healthPollSeconds]);
 
   const counts = health?.counts;
   const last = health?.last_sync ?? {};

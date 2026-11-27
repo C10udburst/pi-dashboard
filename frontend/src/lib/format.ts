@@ -61,13 +61,26 @@ export function fmtDate(bucket: string | null | undefined): string {
   return bucket;
 }
 
+/** Set from preferences: render timestamps in UTC instead of the browser zone. */
+let utcDates = false;
+
+export function setDisplayUtc(value: boolean): void {
+  utcDates = value;
+}
+
+export function displayUtc(): boolean {
+  return utcDates;
+}
+
 export function fmtDateTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
-  const hh = `${d.getHours()}`.padStart(2, '0');
-  const mm = `${d.getMinutes()}`.padStart(2, '0');
-  return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${hh}:${mm}`;
+  const hh = `${utcDates ? d.getUTCHours() : d.getHours()}`.padStart(2, '0');
+  const mm = `${utcDates ? d.getUTCMinutes() : d.getMinutes()}`.padStart(2, '0');
+  const month = utcDates ? d.getUTCMonth() : d.getMonth();
+  const day = utcDates ? d.getUTCDate() : d.getDate();
+  return `${MONTHS[month]} ${day}, ${hh}:${mm}${utcDates ? 'Z' : ''}`;
 }
 
 export function relTime(iso: string | null | undefined): string {

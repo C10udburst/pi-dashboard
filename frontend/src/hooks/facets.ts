@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { FacetItem } from '../lib/api';
 import { getFacets, loadFacets, subscribeFacets } from '../lib/facets';
-import { useFilters, useSynced } from './index';
+import { useFilters, usePrefs, useSynced } from './index';
 
 export function useFacets(kind: 'agents' | 'gateways' | 'models' | 'paths'): FacetItem[] {
   const [items, setItems] = useState<FacetItem[]>(() => getFacets(kind));
@@ -21,5 +21,6 @@ export function useFacets(kind: 'agents' | 'gateways' | 'models' | 'paths'): Fac
 export function useQueryKey(): string {
   const filters = useFilters();
   const synced = useSynced();
-  return `${synced}|${JSON.stringify(filters)}`;
+  const { prefs } = usePrefs();
+  return `${prefs.refreshAfterSync ? synced : 0}|${JSON.stringify(filters)}`;
 }

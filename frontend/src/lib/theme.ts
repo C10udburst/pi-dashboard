@@ -6,24 +6,35 @@
  * ECharts re-reads the raw tokens whenever the theme changes.
  */
 
-export const THEMES: { id: string; label: string; dark: boolean }[] = [
-  { id: 'dark', label: 'dark', dark: true },
-  { id: 'light', label: 'light', dark: false },
-  { id: 'slate', label: 'slate', dark: true },
-  { id: 'pine', label: 'pine', dark: true },
-  { id: 'ember', label: 'ember', dark: true },
-  { id: 'dusk', label: 'dusk', dark: true },
-  { id: 'zenburn', label: 'zenburn', dark: true },
-  { id: 'contrast-dark', label: 'contrast', dark: true },
-  { id: 'mist', label: 'mist', dark: false },
-  { id: 'sand', label: 'sand', dark: false },
-  { id: 'lilac', label: 'lilac', dark: false },
-  { id: 'rose', label: 'rose', dark: false },
-  { id: 'contrast-light', label: 'contrast+', dark: false },
+export interface ThemeEntry {
+  id: string;
+  label: string;
+  dark: boolean;
+  /** swatch triple for the settings picker, mirroring globals.css */
+  bg: string;
+  text: string;
+  accent: string;
+}
+
+export const THEMES: ThemeEntry[] = [
+  { id: 'dark', label: 'dark', dark: true, bg: '#1a1a1a', text: '#e8e8e8', accent: '#a4c2f4' },
+  { id: 'light', label: 'light', dark: false, bg: '#ffffff', text: '#1a1a1a', accent: '#245bce' },
+  { id: 'slate', label: 'slate', dark: true, bg: '#161b26', text: '#e3e8f2', accent: '#8ccfe0' },
+  { id: 'pine', label: 'pine', dark: true, bg: '#19201f', text: '#e6ede8', accent: '#acccb7' },
+  { id: 'ember', label: 'ember', dark: true, bg: '#1f1a16', text: '#ede4da', accent: '#e8b27a' },
+  { id: 'dusk', label: 'dusk', dark: true, bg: '#1e1a24', text: '#ebe6f0', accent: '#cdb4f0' },
+  { id: 'zenburn', label: 'zenburn', dark: true, bg: '#3f3f3f', text: '#dcdccc', accent: '#f0dfaf' },
+  { id: 'contrast-dark', label: 'contrast', dark: true, bg: '#000000', text: '#ffffff', accent: '#ffd60a' },
+  { id: 'mist', label: 'mist', dark: false, bg: '#f4f8f7', text: '#202e2b', accent: '#1e6559' },
+  { id: 'sand', label: 'sand', dark: false, bg: '#faf6ee', text: '#2e2a22', accent: '#7a4f10' },
+  { id: 'lilac', label: 'lilac', dark: false, bg: '#f8f6fc', text: '#2b2635', accent: '#6a43a8' },
+  { id: 'rose', label: 'rose', dark: false, bg: '#fcf7f8', text: '#34282e', accent: '#914360' },
+  { id: 'contrast-light', label: 'contrast+', dark: false, bg: '#ffffff', text: '#000000', accent: '#0034a0' },
 ];
 
+
 const STORAGE_KEY = 'pi-stats:theme';
-const DEFAULT_THEME = 'dark';
+export const DEFAULT_THEME = 'dark';
 
 export interface Palette {
   bg: string;
@@ -143,8 +154,12 @@ function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
   return [h * 360, s, l];
 }
 
+/**
+ * Comma form, always.  ECharts parses colours itself and does not accept the
+ * space-separated CSS Color 4 syntax — it silently falls back to black.
+ */
 function hsl(h: number, s: number, l: number): string {
-  return `hsl(${((h % 360) + 360) % 360} ${Math.round(s * 100)}% ${Math.round(l * 100)}%)`;
+  return `hsl(${Math.round(((h % 360) + 360) % 360)}, ${Math.round(s * 100)}%, ${Math.round(l * 100)}%)`;
 }
 
 /**

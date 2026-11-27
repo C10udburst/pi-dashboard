@@ -178,7 +178,6 @@ export function ActiveChips() {
 
   return (
     <div class="chips">
-      {entries.length === 0 && <Pill>no facet filters</Pill>}
       {entries.map((entry) => (
         <span key={`${entry.kind}:${entry.value}`} class="chip" title={`${KIND_LABEL[entry.kind]}: ${entry.value}`}>
           {truncate(entry.value, 24)}

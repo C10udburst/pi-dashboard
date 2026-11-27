@@ -1,4 +1,5 @@
 import type { TableRow } from '../../lib/api';
+import type { FilterState } from '../../lib/filters';
 import { fmtChars, fmtInt, fmtPct, formatValue, relTime } from '../../lib/format';
 import { EntityCell, ErrorPill, rowColor, ShareBar, Sparkline } from './atoms';
 import type { Column } from './SparklineTable';
@@ -19,13 +20,42 @@ const ENTITY_LABEL: Record<Dimension, string> = {
   agents: 'agent',
 };
 
-function entityColumn(dimension: Dimension, labels: Record<string, string>): Column<TableRow> {
+/** Dimensions the /api/filters vocabulary can be scoped to from a row click. */
+const FILTER_FIELD: Partial<Record<Dimension, keyof FilterState>> = {
+  models: 'models',
+  gateways: 'gateways',
+  projects: 'paths',
+  agents: 'agents',
+};
+
+/** Per-table toggles handed to every cell renderer. */
+export interface ColumnRenderOptions {
+  shareBars?: boolean;
+  sparklines?: boolean;
+}
+
+export interface ColumnOptions extends ColumnRenderOptions {
+  gatewayLabels?: Record<string, string>;
+  shareBars?: boolean;
+  sparklines?: boolean;
+  /** Drill-down target: clicking an entity opens this page scoped to the row. */
+  onPick?: (dimension: Dimension, value: string) => void;
+}
+
+function entityColumn(dimension: Dimension, options: ColumnOptions): Column<TableRow> {
+  const labels = options.gatewayLabels ?? {};
+  const pick = options.onPick && FILTER_FIELD[dimension] ? options.onPick : undefined;
   return {
     id: 'label',
     label: ENTITY_LABEL[dimension],
     sortKey: 'label',
     render: (row) => (
-      <EntityCell value={row.key} label={labels[row.key] ?? row.label} gatewayLabels={labels} />
+      <EntityCell
+        value={row.key}
+        label={labels[row.key] ?? row.label}
+        onPick={pick ? (value) => pick(dimension, value) : undefined}
+        pickTitle={pick ? `open overview filtered to ${row.key}` : undefined}
+      />
     ),
   };
 }
@@ -36,10 +66,10 @@ const calls: Column<TableRow> = {
   title: 'invocations inside the selected range',
   align: 'right',
   width: 96,
-  render: (row) => (
+  render: (row, options) => (
     <>
       <span title={`${fmtPct(row.call_share, 1)} of all calls`}>{fmtInt(row.calls)}</span>
-      <ShareBar ratio={row.call_share / 100} color={rowColor(row.key)} />
+      <ShareBar ratio={row.call_share / 100} color={rowColor(row.key)} enabled={options.shareBars} />
     </>
   ),
 };
@@ -68,10 +98,10 @@ const cost: Column<TableRow> = {
   title: 'USD; the bar is the share of total cost',
   align: 'right',
   width: 104,
-  render: (row) => (
+  render: (row, options) => (
     <>
       <span title={`${fmtPct(row.cost_share, 1)} of total cost`}>{formatValue(row.cost, 'usd')}</span>
-      <ShareBar ratio={row.cost_share / 100} color={rowColor(row.key)} />
+      <ShareBar ratio={row.cost_share / 100} color={rowColor(row.key)} enabled={options.shareBars} />
     </>
   ),
 };
@@ -91,12 +121,12 @@ const attributedCost: Column<TableRow> = {
   title: 'turn cost distributed the same way',
   align: 'right',
   width: 96,
-  render: (row) => (
+  render: (row, options) => (
     <>
       <span title={`${fmtPct(row.attributed_cost_share, 1)} of total cost`}>
         {formatValue(row.attributed_cost, 'usd')}
       </span>
-      <ShareBar ratio={row.attributed_cost_share / 100} color={rowColor(row.key)} />
+      <ShareBar ratio={row.attributed_cost_share / 100} color={rowColor(row.key)} enabled={options.shareBars} />
     </>
   ),
 };
@@ -193,12 +223,14 @@ const EXTRA: Record<Dimension, Column<TableRow>[]> = {
   agents: [avgDuration],
 };
 
-export function columnsFor(dimension: Dimension, gatewayLabels: Record<string, string> = {}): Column<TableRow>[] {
-  const head: Column<TableRow>[] = [entityColumn(dimension, gatewayLabels), calls];
-  const tail: Column<TableRow>[] = [sessions, lastUsed, trend];
+export function columnsFor(dimension: Dimension, options: ColumnOptions = {}): Column<TableRow>[] {
+  const head: Column<TableRow>[] = [entityColumn(dimension, options), calls];
+  const tail: Column<TableRow>[] = [sessions, lastUsed];
+  if (options.sparklines !== false) tail.push(trend);
 
   if (dimension === 'tools') {
-    return [...head, ...EXTRA.tools, tokens, cost, ...tail];
+    // a tool row never carries tokens of its own: usage is attributed per turn
+    return [...head, ...EXTRA.tools, ...tail];
   }
   return [...head, tokens, cost, ...EXTRA[dimension], ...tail];
 }

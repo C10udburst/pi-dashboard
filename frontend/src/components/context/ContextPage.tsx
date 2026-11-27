@@ -1,14 +1,23 @@
 import { useMemo, useState } from 'preact/hooks';
 import { api, type CatalogState, type CompositionCategory, type CompositionPayload } from '../../lib/api';
-import { treemapOption } from '../../lib/charts';
+import { hierarchyTreemapOption, treeColorMap } from '../../lib/charts';
 import { toApiFilters } from '../../lib/filters';
 import { fmtInt, fmtPct, formatValue } from '../../lib/format';
-import { palette } from '../../lib/theme';
-import { useApi, useFilters } from '../../hooks';
+import { palette, seriesColors } from '../../lib/theme';
+import {
+  buildTree,
+  flattenTree,
+  metricValue,
+  sortTree,
+  treemapData,
+  type TreeMetric,
+  type TreeNode,
+} from '../../lib/tree';
+import { useApi, useFilters, usePrefs } from '../../hooks';
 import { useQueryKey } from '../../hooks/facets';
 import { Card, Empty, Segmented, Skeleton } from '../ui';
 import { EChart } from '../charts/EChart';
-import { rowColor, ShareBar } from '../table/atoms';
+import { ShareBar } from '../table/atoms';
 
 /**
  * Context composition island.
@@ -16,6 +25,9 @@ import { rowColor, ShareBar } from '../table/atoms';
  * "avg turn" averages every session's mean turn footprint, "peak session" uses
  * each session's largest turn — the two answers a context-engineer actually
  * wants: what a turn usually costs and what it costs at worst.
+ *
+ * Categories arrive as paths (`tools/mcp/organizeer/list_tasks`), so the treemap
+ * and the breakdown share one tree built from the data itself.
  */
 
 const MODES = [
@@ -23,9 +35,23 @@ const MODES = [
   { value: 'peak_session', label: 'peak', title: 'largest turn of each session' },
 ];
 
+const SPECS: TreeMetric[] = [
+  { key: 'tokens', label: 'tokens', unit: 'tokens' },
+  { key: 'calls', label: 'calls', unit: 'count' },
+];
+
+const TOKENS = SPECS[0];
+
+/** Segments that read better as words than as identifiers. */
+const SEGMENT_LABEL: Record<string, string> = {
+  unused_headroom: 'unused headroom',
+  agents_md: 'AGENTS.md',
+};
+
 export function ContextPage() {
+  const { prefs } = usePrefs();
   const [mode, setMode] = useState('avg_turn');
-  const [headroom, setHeadroom] = useState(true);
+  const [headroom, setHeadroom] = useState(prefs.contextHeadroom);
 
   const apiFilters = toApiFilters(useFilters());
   const queryKey = useQueryKey();
@@ -35,13 +61,17 @@ export function ContextPage() {
   );
 
   const data = request.data as CompositionPayload | null;
-  const categories = data?.categories ?? [];
+  const tree = useMemo(() => buildCompositionTree(data?.categories ?? []), [data]);
 
   return (
     <>
       <Card
         title="Context window footprint"
-        subtitle={data ? `${fmtInt(data.sessions)} sessions · ${mode === 'peak_session' ? 'largest turn' : 'mean turn'}` : undefined}
+        subtitle={
+          data
+            ? `${fmtInt(data.sessions)} sessions · ${mode === 'peak_session' ? 'largest turn' : 'mean turn'}`
+            : undefined
+        }
         tools={
           <>
             <Segmented options={MODES} value={mode} onChange={setMode} ariaLabel="aggregation mode" />
@@ -64,27 +94,137 @@ export function ContextPage() {
         ) : (
           <div class="grid grid-2">
             <UsageSummary data={data} />
-            <UtilisationNote data={data} />
+            {prefs.notes && <UtilisationNote data={data} />}
           </div>
         )}
       </Card>
 
       <Card
         title="Composition"
-        subtitle={data ? `${formatValue(data.used_tokens, 'tokens')} of ${formatValue(data.context_limit, 'tokens')} window` : undefined}
+        subtitle={
+          data
+            ? `${formatValue(data.used_tokens, 'tokens')} of ${formatValue(
+                data.context_limit,
+                'tokens',
+              )} window`
+            : undefined
+        }
       >
         {request.error ? (
           <Empty>{request.error}</Empty>
         ) : !data ? (
           <Skeleton rows={8} />
+        ) : tree.children.length === 0 ? (
+          <Empty>no composition for these filters</Empty>
         ) : (
           <div class="grid grid-2">
-            <ContextTreemap categories={categories} />
-            <ContextBreakdown categories={categories} />
+            <CompositionTreemap tree={tree} />
+            <CompositionBreakdown tree={tree} />
           </div>
         )}
       </Card>
     </>
+  );
+}
+
+/**
+ * Only leaf categories are fed to the tree — the payload already rolls parents
+ * up, and adding both would count a branch twice.
+ */
+function buildCompositionTree(categories: CompositionCategory[]): TreeNode {
+  const parents = new Set(categories.map((c) => c.parent).filter(Boolean) as string[]);
+  const leaves = categories
+    .filter((c) => !parents.has(c.key) && c.tokens > 0)
+    .map((c) => ({ key: c.key, tokens: c.tokens, calls: c.calls }));
+  const tree = buildTree(
+    leaves,
+    (row) => row.key.split('/'),
+    SPECS,
+  );
+  sortTree(tree, TOKENS);
+  return tree;
+}
+
+function CompositionTreemap(props: { tree: TreeNode }) {
+  const option = useMemo(
+    () =>
+      hierarchyTreemapOption(treemapData(props.tree, TOKENS), {
+        unit: 'tokens',
+        metricLabel: 'tokens',
+        detail: (path) => {
+          const node = findNode(props.tree, path);
+          return node && node.values.calls ? `calls ${fmtInt(node.values.calls)}` : null;
+        },
+        dimPaths: ['unused_headroom'],
+      }),
+    [props.tree],
+  );
+  return <EChart option={option} height={320} emptyMessage="nothing accounted for" />;
+}
+
+function findNode(node: TreeNode, path: string): TreeNode | null {
+  if (node.path === path) return node;
+  for (const child of node.children) {
+    const hit = findNode(child, path);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function CompositionBreakdown(props: { tree: TreeNode }) {
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const pal = palette();
+  const branchColors = useMemo(
+    () => seriesColors(Math.max(props.tree.children.length, 6), pal),
+    [props.tree, pal],
+  );
+  const rows = useMemo(() => flattenTree(props.tree, collapsed), [props.tree, collapsed]);
+  const colors = useMemo(() => treeColorMap(props.tree, branchColors, pal.dark), [props.tree, branchColors, pal.dark]);
+
+  if (!rows.length) return <Empty>nothing accounted for</Empty>;
+
+  const toggle = (path: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+
+  return (
+    <div class="treerows">
+      {rows.map((row) => {
+        const color = colors.get(row.node.path) ?? pal.border;
+        const tokens = metricValue(row.node, TOKENS);
+        const pct = props.tree.values.tokens
+          ? (tokens / props.tree.values.tokens) * 100
+          : 0;
+        return (
+          <div
+            key={row.node.path}
+            class="treerow"
+            style={{ paddingLeft: `${row.depth * 14}px` }}
+            title={`${row.node.path}: ${fmtInt(Math.round(tokens))} tokens${
+              row.node.values.calls ? ` · ${fmtInt(row.node.values.calls)} calls` : ''
+            }`}
+          >
+            <button
+              type="button"
+              class={`treefold ${row.hasChildren ? '' : 'is-leaf'}`}
+              onClick={() => row.hasChildren && toggle(row.node.path)}
+              aria-label={row.hasChildren ? `${row.expanded ? 'collapse' : 'expand'} ${row.node.segment}` : row.node.segment}
+            >
+              {row.hasChildren ? (row.expanded ? '▾' : '▸') : '·'}
+            </button>
+            <span class="dot" style={{ background: color }} aria-hidden="true" />
+            <span class="treename">{SEGMENT_LABEL[row.node.segment] ?? row.node.segment}</span>
+            <span class="num micro">{formatValue(Math.round(tokens), 'tokens')}</span>
+            <span class="num micro treepct">{fmtPct(pct, 1)}</span>
+            <ShareBar ratio={pct / 100} color={color} />
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -137,60 +277,8 @@ function UtilisationNote(props: { data: CompositionPayload }) {
           {fmtPct(biggest.pct, 1)}.
         </>
       )}{' '}
-      <span class="tag">headroom</span> is unfilled window, not measured content.
-    </div>
-  );
-}
-
-function ContextTreemap(props: { categories: CompositionCategory[] }) {
-  const pal = palette();
-  const option = useMemo(() => {
-    if (!props.categories.length) return null;
-    return treemapOption(props.categories, pal);
-  }, [props.categories, pal]);
-
-  return <EChart option={option} height={320} emptyMessage="no composition for these filters" />;
-}
-
-function ContextBreakdown(props: { categories: CompositionCategory[] }) {
-  const rows = props.categories.filter((category) => category.tokens > 0);
-  if (!rows.length) return <Empty>nothing accounted for</Empty>;
-  return (
-    <div style="display:flex;flex-direction:column;gap:4px;min-width:0">
-      {rows.map((category) => (
-        <div key={category.key} style="min-width:0">
-          <div style="display:flex;align-items:baseline;gap:8px">
-            <span class="dot" style={{ background: rowColor(category.key) }} aria-hidden="true" />
-            <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title={category.key}>
-              {category.label}
-            </span>
-            <span class="num micro">{formatValue(category.tokens, 'tokens')}</span>
-            <span class="num micro" style="width:46px">
-              {fmtPct(category.pct, 1)}
-            </span>
-          </div>
-          <ShareBar ratio={category.pct / 100} color={rowColor(category.key)} />
-          {category.children && category.children.length > 0 && (
-            <div style="margin:3px 0 0 13px;display:flex;flex-direction:column;gap:2px">
-              {category.children.slice(0, 8).map((child) => (
-                <div
-                  key={child.key}
-                  style="display:flex;align-items:baseline;gap:8px"
-                  title={`${child.label}: ${fmtInt(child.tokens)} tokens${child.calls ? ` · ${fmtInt(child.calls)} calls` : ''}`}
-                >
-                  <span class="micro" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-                    {child.label}
-                  </span>
-                  <span class="num micro">{formatValue(child.tokens, 'tokens')}</span>
-                  <span class="num micro" style="width:46px">
-                    {fmtPct(child.pct, 1)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ))}
+      <span class="tag">headroom</span> is unfilled window, not measured content. Expand{' '}
+      <span class="tag">tools</span> to see each tool, with MCP calls grouped under their server.
     </div>
   );
 }

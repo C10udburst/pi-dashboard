@@ -8,14 +8,16 @@
  */
 
 import { initFilters } from './filters';
-import { initTheme } from './theme';
+import { initPrefs, getPrefs } from './prefs';
+import { setDisplayUtc } from './format';
 
 let started = false;
 
 export function initClient(): void {
   if (started) return;
   started = true;
-  initTheme();
+  const prefs = initPrefs();
+  setDisplayUtc(prefs.dateDisplay === 'utc');
   initFilters();
 }
 

@@ -1,7 +1,8 @@
-import { useState } from 'preact/hooks';
+import { useMemo, useState } from 'preact/hooks';
 import { KpiStrip } from '../kpi/KpiStrip';
 import { MetricCard, type Bucket } from '../charts/MetricCard';
 import { PageControls } from '../PageControls';
+import { usePrefs } from '../../hooks';
 import type { ChartKind } from '../../lib/charts';
 
 /**
@@ -35,20 +36,22 @@ const CARDS: Spec[] = [
   { metric: 'messages', label: 'Messages', unit: 'count', kind: 'bar' },
   { metric: 'user_messages', label: 'User turns', unit: 'count', kind: 'bar' },
   { metric: 'sessions', label: 'Active sessions', unit: 'count', kind: 'bar', groupable: false },
+  { metric: 'compactions', label: 'Compactions', unit: 'count', kind: 'bar' },
 ];
 
 export function OverviewPage() {
-  const [bucket, setBucket] = useState<Bucket>('day');
+  const { prefs } = usePrefs();
+  const [bucket, setBucket] = useState<Bucket>(prefs.grain);
+  const cards = useMemo(
+    () => CARDS.map((spec) => ({ ...spec, kind: spec.kind ?? prefs.chartKind })),
+    [prefs.chartKind],
+  );
   return (
     <>
       <KpiStrip />
-      <PageControls bucket={bucket} onBucket={setBucket}>
-        <span class="micro" title="each card asks for one metric; heatmaps always cover the full history">
-          cards query independently — split a card by model, gateway, tool, role, agent or project
-        </span>
-      </PageControls>
+      <PageControls bucket={bucket} onBucket={setBucket} />
       <div class="grid grid-2">
-        {CARDS.map((spec) => (
+        {cards.map((spec) => (
           <MetricCard
             key={spec.metric}
             metric={spec.metric}

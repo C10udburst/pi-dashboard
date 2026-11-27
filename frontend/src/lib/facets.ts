@@ -5,7 +5,7 @@
  * (with a shared in-flight promise) rather than in React-style context.
  */
 
-import { api, type FacetItem, type FiltersPayload } from './api';
+import { api, type FacetItem, type FiltersPayload, type MetricMeta } from './api';
 import { setBounds } from './filters';
 
 let cached: FiltersPayload | null = null;
@@ -36,6 +36,11 @@ export function getFacets(kind: string): FacetItem[] {
   if (kind !== 'gateways') return items;
   const labels = cached.gateway_labels ?? {};
   return items.map((item) => ({ ...item, label: labels[item.value] ?? item.value }));
+}
+
+/** What the UI may offer for a metric; undefined until the catalogue arrives. */
+export function metricMeta(key: string): MetricMeta | undefined {
+  return cached?.metrics.find((m) => m.key === key);
 }
 
 export function getFacetPayload(): FiltersPayload | null {

@@ -14,7 +14,8 @@ import {
   VisualMapComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import type { CompositionCategory, Series } from './api';
+import type { Series } from './api';
+import type { TreeNode, TreemapNode } from './tree';
 import { fmtDate, fmtInt, fmtPct, formatValue } from './format';
 import { heatRamp, onThemeChange, palette, seriesColors, type Palette } from './theme';
 
@@ -87,9 +88,20 @@ function calendarOption(
   const dates = pairs.map((p) => p[0]).sort();
   const first = meta.start ?? dates[0] ?? `${new Date().getFullYear()}-01-01`;
   const last = meta.end ?? dates[dates.length - 1] ?? new Date().toISOString().slice(0, 10);
+  const daySpan = Math.max(
+    1,
+    Math.round((new Date(last).getTime() - new Date(first).getTime()) / 86_400_000) + 1,
+  );
   const startYear = Number(first.slice(0, 4));
   const endYear = Number(last.slice(0, 4));
   const multiYear = endYear > startYear;
+  // Never pad to a whole calendar year: a 7-day selection draws 7 cells. Only
+  // windows wider than a year get year-shaped ranges.
+  const narrow = daySpan <= 372;
+  const calendarRange: [string, string] | [number, number] = narrow
+    ? [first, last]
+    : [startYear, endYear];
+  const cellSize: number | 'auto' = daySpan <= 10 ? 30 : daySpan <= 60 ? 20 : 'auto';
 
   return {
     animation: false,
@@ -117,12 +129,13 @@ function calendarOption(
       inRange: { color: heatRamp(pal) },
     },
     calendar: {
-      top: 16,
-      left: 34,
+      top: 26,
+      left: daySpan <= 60 ? 30 : 34,
       right: 12,
       bottom: 26,
-      range: multiYear ? [startYear, endYear] : startYear,
-      cellSize: multiYear ? [11, 11] : [13, 13],
+      range: calendarRange,
+      orient: 'vertical' as const,
+      cellSize,
       gap: 3,
       splitLine: { show: false },
       itemStyle: {
@@ -131,7 +144,7 @@ function calendarOption(
         borderColor: 'transparent',
       },
       yearLabel: {
-        show: multiYear,
+        show: !narrow,
         color: pal.muted,
         fontSize: 10,
         fontFamily: MONO,
@@ -139,7 +152,7 @@ function calendarOption(
         position: 'left',
       },
       monthLabel: {
-        show: true,
+        show: daySpan > 40,   // one month needs no month name
         color: pal.dim,
         fontSize: 9,
         fontFamily: MONO,
@@ -201,7 +214,10 @@ function cartesianOption(
                 { offset: 1, color: 'transparent' },
               ]), opacity: 0.16 }
             : undefined,
-        emphasis: { focus: 'series' },
+        // focus:'series' + an axis tooltip blurs *every* line away on hover, so
+        // highlight the hovered line instead of dimming the rest.
+        emphasis: { focus: 'none', lineStyle: { width: 2.2 }, itemStyle: { opacity: 1 } },
+        blur: { lineStyle: { opacity: 1 }, itemStyle: { opacity: 1 } },
       };
     }
     return {
@@ -212,7 +228,8 @@ function cartesianOption(
       barMaxWidth: stacked ? 14 : Math.max(3, Math.min(18, Math.floor(600 / Math.max(buckets.length, 1)))),
       barGap: '12%',
       itemStyle: { color, borderRadius: kind === 'bar' && !stacked ? [2, 2, 0, 0] : 0 },
-      emphasis: { focus: 'series' },
+      emphasis: { focus: 'none', itemStyle: { borderColor: pal.text, borderWidth: 1 } },
+      blur: { itemStyle: { opacity: 1 } },
     };
   });
 
@@ -304,31 +321,60 @@ function formatAxisTooltip(params: TooltipParam[], unit: string, pal: Palette): 
 
 /* ---------------------------------------------------------------- treemap -- */
 
-export function treemapOption(categories: CompositionCategory[], pal: Palette): Option {
-  const colors = seriesColors(Math.max(categories.length, 6), pal);
-  const data = categories.map((cat, index) => {
-    const color = colors[index % colors.length];
-    const node: Record<string, unknown> = {
-      name: cat.label,
-      value: Math.max(cat.tokens, 0),
-      key: cat.key,
-      pct: cat.pct,
-      itemStyle: { color: cat.key === 'unused_headroom' ? pal.hover : color, opacity: cat.key === 'unused_headroom' ? 0.35 : 1 },
-    };
-    const kids = cat.children ?? [];
-    if (kids.length) {
-      node.children = kids.map((child, childIndex) => ({
-        name: child.label,
-        value: Math.max(child.tokens, 0),
-        key: child.key,
-        pct: child.pct,
-        calls: child.calls ?? 0,
-        itemStyle: {
-          color: shade(color, childIndex / Math.max(kids.length, 1), pal.dark),
-        },
-      }));
+/**
+ * Recursive treemap over path-shaped nodes (see lib/tree).  Colour identifies
+ * the top-level branch, shading separates siblings, so an MCP server and its
+ * tools read as one family without any hard-coded category list.
+ */
+export function hierarchyTreemapOption(
+  nodes: TreemapNode[],
+  meta: {
+    unit: string;
+    metricLabel: string;
+    detail?: (path: string) => string | null;
+    /** paths that are not content (unused window): flat fill, dim ink */
+    dimPaths?: string[];
+  },
+): Option {
+  const pal = palette();
+  const paletteColors = seriesColors(Math.max(nodes.length, 6), pal);
+
+  const total = (list: TreemapNode[]): number =>
+    list.reduce((acc, node) => acc + (node.children?.length ? total(node.children) : node.value), 0);
+  const grand = total(nodes) || 1;
+
+  type Styled = Record<string, unknown>;
+  const style = (list: TreemapNode[], color: string, depth: number): Styled[] =>
+    list.map((node, index) => {
+      const own = node.children?.length ? color : shade(color, (index + 1) / (list.length + 1), pal.dark);
+      const value = node.children?.length ? total(node.children) : node.value;
+      const entry: Styled = {
+        name: node.name,
+        value,
+        path: node.path,
+        pct: (value / grand) * 100,
+        itemStyle: { color: own },
+      };
+      if (node.children?.length) entry.children = style(node.children, color, depth + 1);
+      return entry;
+    });
+
+  const dim = new Set(meta.dimPaths ?? []);
+  const dimStyle = { color: pal.border, opacity: 0.28 };
+  const data = nodes.map((node, index) => {
+    const color = paletteColors[index % paletteColors.length];
+    if (dim.has(node.path)) {
+      return { name: node.name, value: node.children?.length ? total(node.children) : node.value,
+               path: node.path, pct: (node.value / grand) * 100, itemStyle: dimStyle,
+               label: { color: pal.muted }, upperLabel: { color: pal.muted } };
     }
-    return node;
+    if (node.children?.length) {
+      return { name: node.name, value: total(node.children), path: node.path,
+               pct: (total(node.children) / grand) * 100,
+               itemStyle: { color }, children: style(node.children, color, 1) };
+    }
+    return { name: node.name, value: node.value, path: node.path,
+             pct: (node.value / grand) * 100, itemStyle: { color } };
   });
 
   return {
@@ -339,29 +385,39 @@ export function treemapOption(categories: CompositionCategory[], pal: Palette): 
         name: string;
         value: number;
         treePathInfo?: { name: string }[];
-        data?: { pct?: number; calls?: number };
+        data?: { pct?: number };
       }) => {
-        const pct = params.data?.pct;
-        const calls = params.data?.calls;
         const path = (params.treePathInfo ?? []).slice(1, -1).map((p) => p.name).join(' › ');
-        return `<div style="min-width:150px">${
+        const extra = (params as { data?: { path?: string } }).data?.path ?? params.name;
+        const detail = meta.detail?.(extra);
+        return `<div style="min-width:160px">${
           path ? `<div style="color:${pal.dim};font-size:10px">${path}</div>` : ''
         }<div style="font-size:12px;margin:1px 0 3px"><b>${params.name}</b></div>
         <div style="display:flex;justify-content:space-between;gap:10px"><span style="color:${
           pal.muted
-        }">tokens</span><b>${fmtInt(Number(params.value ?? 0))}</b></div>
-        ${pct !== undefined ? `<div style="display:flex;justify-content:space-between;gap:10px"><span style="color:${
-          pal.muted
-        }">share</span><b>${fmtPct(pct, 2)}</b></div>` : ''}
-        ${calls !== undefined ? `<div style="display:flex;justify-content:space-between;gap:10px"><span style="color:${
-          pal.muted
-        }">calls</span><b>${fmtInt(calls)}</b></div>` : ''}</div>`;
+        }">${meta.metricLabel.toLowerCase()}</span><b>${formatUnit(
+          Number(params.value ?? 0),
+          meta.unit,
+        )}</b></div>
+        ${
+          params.data?.pct !== undefined
+            ? `<div style="display:flex;justify-content:space-between;gap:10px"><span style="color:${
+                pal.muted
+              }">share</span><b>${fmtPct(params.data.pct, 2)}</b></div>`
+            : ''
+        }${
+          detail
+            ? `<div style="display:flex;justify-content:space-between;gap:10px"><span style="color:${
+                pal.muted
+              }">${detail.split(' ')[0]}</span><b>${detail.split(' ').slice(1).join(' ')}</b></div>`
+            : ''
+        }</div>`;
       },
     },
     series: [
       {
         type: 'treemap',
-        name: 'context',
+        name: meta.metricLabel,
         data,
         left: 2,
         right: 2,
@@ -389,9 +445,7 @@ export function treemapOption(categories: CompositionCategory[], pal: Palette): 
           show: true,
           formatter: (params: { name: string; data?: { pct?: number } }) => {
             const pct = params.data?.pct;
-            return pct === undefined
-              ? params.name
-              : `{t|${params.name}}\n{p|${fmtPct(pct, 1)}}`;
+            return pct === undefined ? params.name : `{t|${params.name}}\n{p|${fmtPct(pct, 1)}}`;
           },
           fontFamily: MONO,
           fontSize: 11,
@@ -410,6 +464,8 @@ export function treemapOption(categories: CompositionCategory[], pal: Palette): 
           fontSize: 10,
           color: pal.text,
           overflow: 'truncate',
+          // the strip has its own style scope, so no `{t|…}` rich markup here
+          formatter: (params: { name: string }) => params.name,
         },
         itemStyle: { borderWidth: 1, gapWidth: 2, borderColor: pal.bg, borderRadius: 3 },
         levels: [
@@ -418,6 +474,10 @@ export function treemapOption(categories: CompositionCategory[], pal: Palette): 
             itemStyle: { borderWidth: 1, gapWidth: 2, borderColor: pal.bg, borderRadius: 3 },
             upperLabel: { show: true, height: 17, color: pal.text },
           },
+          {
+            itemStyle: { borderWidth: 1, gapWidth: 2, borderColor: pal.bg, borderRadius: 2 },
+            upperLabel: { show: true, height: 15, color: pal.text },
+          },
           { itemStyle: { borderWidth: 1, gapWidth: 1, borderColor: pal.bg }, upperLabel: { show: false } },
         ],
       },
@@ -425,8 +485,32 @@ export function treemapOption(categories: CompositionCategory[], pal: Palette): 
   };
 }
 
-function shade(hslColor: string, ratio: number, dark: boolean): string {
-  const match = /hsl\(([\d.]+)\s+([\d.]+)%\s+([\d.]+)%\)/.exec(hslColor);
+/**
+ * Colour per node path: top-level branches take palette slots, descendants take
+ * a shade of their parent. Rows and tiles must agree, so both ask for this map.
+ */
+export function treeColorMap(root: TreeNode | null, slots: string[], dark: boolean): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!root) return out;
+  const walk = (node: TreeNode, color: string) => {
+    const kids = node.children;
+    kids.forEach((child, index) => {
+      const own = kids.length > 1 ? shade(color, (index + 1) / (kids.length + 1), dark) : color;
+      out.set(child.path, own);
+      walk(child, own);
+    });
+  };
+  root.children.forEach((child, index) => {
+    const base = slots[index % slots.length];
+    out.set(child.path, base);
+    walk(child, base);
+  });
+  return out;
+}
+
+/** Lighter/darker variant of a palette colour, used to separate siblings. */
+export function shade(hslColor: string, ratio: number, dark: boolean): string {
+  const match = /hsl\(\s*([\d.]+)[\s,]+([\d.]+)%[\s,]+([\d.]+)%\s*\)/.exec(hslColor);
   if (!match) return hslColor;
   const [, h, s, l] = match.map(Number);
   const step = ((ratio % 1) - 0.5) * 26;
@@ -466,6 +550,7 @@ export function createChart(el: HTMLElement, build: () => Option): ChartHandle {
   };
 }
 
+/** Heatmap is always a calendar, clamped to the selected window (see calendarOption). */
 export function metricOption(
   kind: ChartKind,
   buckets: string[],

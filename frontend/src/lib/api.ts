@@ -20,6 +20,8 @@ export interface MetricMeta {
   label: string;
   unit: string;
   groupable: boolean;
+  /** usage is attributed per tool call only for these metrics */
+  tool_groupable: boolean;
 }
 
 export interface FiltersPayload {
@@ -46,6 +48,8 @@ export interface MetricBlock {
   label: string;
   unit: string;
   group_by: string | null;
+  /** why a grouping came back empty, e.g. tokens cannot be split by role */
+  note: string | null;
   total: number;
   series: Series[];
 }
@@ -65,20 +69,17 @@ export interface KpiItem {
   delta_pct: number | null;
 }
 
-export interface CompositionChild {
-  key: string;
-  label: string;
-  tokens: number;
-  pct: number;
-  calls?: number;
-}
-
 export interface CompositionCategory {
+  /** category path: `agent_messages`, `tools/bash`, `tools/mcp/organizeer/list_tasks` */
   key: string;
+  /** last path segment */
+  segment: string;
   label: string;
+  parent: string | null;
+  depth: number;
   tokens: number;
   pct: number;
-  children?: CompositionChild[];
+  calls: number;
 }
 
 export interface CompositionPayload {
@@ -121,7 +122,11 @@ export interface TablePayload {
   sort_by: string;
   order: string;
   buckets: string[];
+  /** every matching row, before paging */
   total_rows: number;
+  offset: number;
+  limit: number;
+  row_count: number;
   rows: TableRow[];
 }
 
@@ -147,11 +152,12 @@ export interface ResolvedPricing {
 }
 
 export interface CatalogState {
-  synced_at?: number;
-  sources?: string[];
-  errors?: string[];
-  prices?: number;
-  models?: number;
+  /** unix seconds of the last catalogue fetch, null when never fetched */
+  synced_at: number | null;
+  sources: string[];
+  errors: string[];
+  prices: number;
+  models: number;
 }
 
 export interface HealthPayload {
@@ -176,6 +182,10 @@ export interface HealthPayload {
 export interface SessionRow {
   session_uuid: string;
   agent_name: string;
+  /** root word, e.g. "pi" or "omp" */
+  source_label: string;
+  /** composite identity shown in tables: `pi/agent`, `omp/agent`, `pi/web` */
+  agent_label: string;
   source_root: string;
   resolved_disk_path: string;
   llm_gateway: string | null;
@@ -244,11 +254,18 @@ export const api = {
     order: 'asc' | 'desc' = 'desc',
     bucket = 'day',
     limit = 0,
+    offset = 0,
     signal?: AbortSignal,
   ) =>
     getJSON<TablePayload>(
       `/api/tables/${dimension}`,
-      toParams(f, { sort_by: sortBy, order, bucket, limit: limit || undefined }),
+      toParams(f, {
+        sort_by: sortBy,
+        order,
+        bucket,
+        limit: limit || undefined,
+        offset: offset || undefined,
+      }),
       signal,
     ),
   sessions: (f: FilterParams, limit = 40, offset = 0, signal?: AbortSignal) =>

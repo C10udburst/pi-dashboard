@@ -1,5 +1,6 @@
 import type { ComponentChildren } from 'preact';
 import { Empty } from '../ui';
+import type { ColumnRenderOptions } from './columns';
 
 /**
  * Sortable, dense data table.
@@ -16,12 +17,13 @@ export interface Column<T> {
   sortKey?: string | false;
   align?: 'left' | 'right';
   width?: number;
-  render: (row: T) => ComponentChildren;
+  render: (row: T, options: ColumnRenderOptions) => ComponentChildren;
 }
 
 export interface SparklineTableProps<T> {
   columns: Column<T>[];
   rows: T[];
+  renderOptions?: ColumnRenderOptions;
   rowKey: (row: T) => string;
   sortBy: string;
   order: 'asc' | 'desc';
@@ -84,7 +86,7 @@ export function SparklineTable<T>(props: SparklineTableProps<T>) {
                     key={column.id}
                     class={column.align === 'right' ? 'num' : undefined}
                   >
-                    {column.render(row)}
+                    {column.render(row, props.renderOptions ?? {})}
                   </td>
                 ))}
               </tr>

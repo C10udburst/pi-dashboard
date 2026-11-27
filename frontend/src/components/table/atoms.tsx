@@ -57,7 +57,8 @@ export function Sparkline(props: SparklineProps) {
 }
 
 /** 3px share bar behind a numeric cell. */
-export function ShareBar(props: { ratio: number; color?: string }) {
+export function ShareBar(props: { ratio: number; color?: string; enabled?: boolean }) {
+  if (props.enabled === false) return null;
   const ratio = Math.max(0, Math.min(1, props.ratio || 0));
   return (
     <span class="metricbar" title={`${fmtPct(ratio * 100, 1)} of total`}>
@@ -73,17 +74,44 @@ export function ShareBar(props: { ratio: number; color?: string }) {
   );
 }
 
-export function EntityCell(props: { value: string; label?: string; gatewayLabels?: Record<string, string> }) {
-  const pal = palette();
+/**
+ * Row identity.  When `onPick` is given the name becomes a link: the dimension
+ * has a matching filter, so clicking it opens the overview scoped to this row.
+ */
+export function EntityCell(props: {
+  value: string;
+  label?: string;
+  onPick?: (value: string) => void;
+  pickTitle?: string;
+}) {
   const dark = isDark();
   const text = props.label ?? props.value;
-  return (
-    <span style="display:inline-flex;align-items:center;gap:6px;min-width:0">
-      <span class="dot" style={{ background: entityColor(props.value, dark) }} aria-hidden="true" />
-      <span title={props.value} style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-        {truncate(text, 42)}
+  const dot = <span class="dot" style={{ background: entityColor(props.value, dark) }} aria-hidden="true" />;
+
+  if (!props.onPick) {
+    return (
+      <span class="entity">
+        {dot}
+        <span class="ellipsis" title={props.value}>
+          {truncate(text, 42)}
+        </span>
       </span>
-      {pal ? null : null}
+    );
+  }
+
+  return (
+    <span class="entity">
+      {dot}
+      <button
+        type="button"
+        class="entitylink"
+        title={props.pickTitle ?? `overview filtered to ${props.value}`}
+        onClick={() => props.onPick?.(props.value)}
+      >
+        <span class="ellipsis" title={props.value}>
+          {truncate(text, 42)}
+        </span>
+      </button>
     </span>
   );
 }
