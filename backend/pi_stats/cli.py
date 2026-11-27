@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import Settings
+from .config import Settings, resolve_roots
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -18,9 +18,16 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--pi-dir", action="append", default=[], metavar="DIR",
-                   help="a ~/.pi style root (repeatable)")
+                   help="alias for --extra-agent pointing at a .pi style home (repeatable)")
     p.add_argument("--omp-dir", action="append", default=[], metavar="DIR",
-                   help="a ~/.omp style root (repeatable)")
+                   help="alias for --extra-agent pointing at an .omp style home (repeatable)")
+    p.add_argument("--extra-agent", action="append", default=[], metavar="DIR",
+                   help="an additional agent home to scan (repeatable); "
+                        "any directory holding {agent}/sessions/{cwd}/*.jsonl")
+    p.add_argument("--agent-dir", action="append", default=[], metavar="DIR",
+                   help="alias of --extra-agent")
+    p.add_argument("--no-default-agents", action="store_true",
+                   help="skip the built-in ~/.pi and ~/.omp homes; scan only what is passed in")
     p.add_argument("--root", action="append", default=[], metavar="DIR",
                    help="any directory containing {agent}/sessions/{path}/*.jsonl (repeatable)")
     p.add_argument("--db-path", metavar="FILE", help="SQLite database path")
@@ -52,13 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def settings_from_args(args: argparse.Namespace) -> Settings:
     s = Settings()
-    roots: list[Path] = []
-    for raw in [*args.root, *args.pi_dir, *args.omp_dir]:
-        path = Path(raw).expanduser()
-        if path not in roots:
-            roots.append(path)
-    if roots:
-        s.roots = roots
+    explicit = [*args.extra_agent, *args.agent_dir, *args.root, *args.pi_dir, *args.omp_dir]
+    if explicit or args.no_default_agents:
+        s.roots = resolve_roots(explicit, include_defaults=not args.no_default_agents)
     if args.db_path:
         s.db_path = Path(args.db_path).expanduser()
     if args.static_dir:
@@ -93,7 +96,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if not settings.existing_roots:
         log.warning(
-            "no session roots found (looked at: %s); pass --pi-dir/--omp-dir/--root",
+            "no session roots found (looked at: %s); pass --extra-agent DIR, or --no-default-agents "
+            "with explicit roots",
             ", ".join(str(p) for p in settings.roots) or "nothing",
         )
     log.info("roots: %s", ", ".join(str(p) for p in settings.existing_roots) or "-")

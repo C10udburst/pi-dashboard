@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -29,6 +30,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     session_uuid       TEXT PRIMARY KEY,
     agent_name         TEXT NOT NULL,
     source_root        TEXT NOT NULL,
+    -- short root word ("pi", "omp"); agent names repeat across roots, so rows
+    -- are keyed pi/agent vs omp/agent
+    source_label       TEXT NOT NULL DEFAULT '',
     encoded_path       TEXT NOT NULL,
     resolved_disk_path TEXT NOT NULL,
     llm_gateway        TEXT,
@@ -64,6 +68,7 @@ CREATE TABLE IF NOT EXISTS events (
     model              TEXT,
     llm_gateway        TEXT,
     agent_name         TEXT NOT NULL,
+    source_label       TEXT NOT NULL DEFAULT '',
     resolved_disk_path TEXT NOT NULL,
     input_tokens       INTEGER NOT NULL DEFAULT 0,
     output_tokens      INTEGER NOT NULL DEFAULT 0,
@@ -91,6 +96,7 @@ CREATE INDEX IF NOT EXISTS idx_events_session ON events (session_uuid);
 CREATE TABLE IF NOT EXISTS session_context_composition (
     session_uuid        TEXT PRIMARY KEY REFERENCES sessions (session_uuid) ON DELETE CASCADE,
     agent_name          TEXT NOT NULL,
+    source_label        TEXT NOT NULL DEFAULT '',
     model               TEXT,
     llm_gateway         TEXT,
     resolved_disk_path  TEXT NOT NULL,
@@ -100,27 +106,22 @@ CREATE TABLE IF NOT EXISTS session_context_composition (
     peak_prompt_tokens  INTEGER NOT NULL DEFAULT 0,
     avg_turn_tokens     INTEGER NOT NULL DEFAULT 0,
     avg_prompt_tokens   INTEGER NOT NULL DEFAULT 0,
-    peak_system_prompt  INTEGER NOT NULL DEFAULT 0,
-    peak_agents_md      INTEGER NOT NULL DEFAULT 0,
-    peak_injected_context INTEGER NOT NULL DEFAULT 0,
-    peak_user_messages  INTEGER NOT NULL DEFAULT 0,
-    peak_agent_messages INTEGER NOT NULL DEFAULT 0,
-    peak_tool_calls     INTEGER NOT NULL DEFAULT 0,
-    peak_tool_outputs   INTEGER NOT NULL DEFAULT 0,
-    avg_system_prompt   INTEGER NOT NULL DEFAULT 0,
-    avg_agents_md       INTEGER NOT NULL DEFAULT 0,
-    avg_injected_context INTEGER NOT NULL DEFAULT 0,
-    avg_user_messages   INTEGER NOT NULL DEFAULT 0,
-    avg_agent_messages  INTEGER NOT NULL DEFAULT 0,
-    avg_tool_calls      INTEGER NOT NULL DEFAULT 0,
-    avg_tool_outputs    INTEGER NOT NULL DEFAULT 0,
-    peak_tool_outputs_json TEXT NOT NULL DEFAULT '{}',
-    avg_tool_outputs_json  TEXT NOT NULL DEFAULT '{}',
     turns_with_usage    INTEGER NOT NULL DEFAULT 0
+);
+-- One row per context category per session. Categories are paths
+-- (`tools/mcp/organizeer/list_tasks`), so the tree the dashboard draws is a
+-- property of the data, not of a fixed column list.
+CREATE TABLE IF NOT EXISTS session_context_category (
+    session_uuid  TEXT NOT NULL REFERENCES sessions (session_uuid) ON DELETE CASCADE,
+    category      TEXT NOT NULL,
+    peak_tokens   REAL NOT NULL DEFAULT 0,
+    avg_tokens    REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_uuid, category)
 );
 CREATE INDEX IF NOT EXISTS idx_ctx_agent ON session_context_composition (agent_name);
 CREATE INDEX IF NOT EXISTS idx_ctx_date ON session_context_composition (session_date);
 CREATE INDEX IF NOT EXISTS idx_ctx_path ON session_context_composition (resolved_disk_path);
+CREATE INDEX IF NOT EXISTS idx_ctx_cat ON session_context_category (category);
 
 -- Pure price table: patterns may be exact model ids or fnmatch globs.
 CREATE TABLE IF NOT EXISTS model_pricing (
@@ -206,6 +207,61 @@ def bootstrap(db_path: Path | str) -> sqlite3.Connection:
     ensure_meta(conn)
     init_db(conn)
     return conn
+
+
+class Database:
+    """A connection per thread, behind one object.
+
+    A sqlite handle must not be used from two threads at once, while FastAPI runs
+    every sync endpoint in a worker thread — sharing one handle produces
+    `InterfaceError: bad parameter or other API misuse` as soon as a dashboard
+    fires a dozen parallel requests. WAL mode lets the readers overlap; writers
+    serialise on the database lock (busy_timeout covers the wait).
+
+    Attribute access forwards to the calling thread's connection, so query code
+    keeps taking a plain `conn`.
+    """
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path).expanduser()
+        self._local = threading.local()
+        self._open: list[sqlite3.Connection] = []
+        self._guard = threading.Lock()
+        # schema creation happens once per process, not once per thread
+        self._booted = threading.Event()
+
+    def connection(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            if self._booted.is_set():
+                conn = connect(self.db_path)
+            else:
+                conn = bootstrap(self.db_path)
+                self._booted.set()
+            self._local.conn = conn
+            with self._guard:
+                self._open.append(conn)
+        return conn
+
+    def __getattr__(self, name: str):
+        return getattr(self.connection(), name)
+
+    # `with conn:` inside a transaction must reach this thread's handle; Python
+    # looks up context-manager protocols on the type, so forward them explicitly.
+    def __enter__(self) -> sqlite3.Connection:
+        return self.connection().__enter__()
+
+    def __exit__(self, exc_type, exc, tb) -> bool | None:
+        return self.connection().__exit__(exc_type, exc, tb)
+
+    def close(self) -> None:
+        with self._guard:
+            for conn in self._open:
+                try:
+                    conn.close()
+                except sqlite3.Error:  # already gone: nothing to clean up
+                    pass
+            self._open.clear()
 
 
 def json_dump(obj: object) -> str:

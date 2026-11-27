@@ -32,6 +32,33 @@ SECTION_CATEGORY = {
 }
 # Compaction rewrites the transcript but never the system prompt / project rules.
 PINNED_CATEGORIES = frozenset({"system_prompt", "agents_md"})
+MCP_TOOL_PREFIX = "mcp__"
+
+
+def tool_category(name: str | None) -> str:
+    """Context path for a tool call: `tools/{tool}`, MCP calls nested deeper.
+
+    Paths are `/`-separated so the dashboard can build a tree:
+    `tools/mcp/organizeer/list_tasks`. Call and output chars land on the same
+    node, so a tool's footprint is the whole conversation cost of using it.
+    """
+    raw = (name or "unknown").strip() or "unknown"
+    if raw.startswith(MCP_TOOL_PREFIX):
+        parts = [p for p in raw[len(MCP_TOOL_PREFIX):].split("__") if p]
+        provider = parts[0] if parts else "unknown"
+        tool = parts[1] if len(parts) > 1 else "call"
+        return f"tools/mcp/{_slug(provider)}/{_slug(tool)}"
+    if raw.startswith("mcp:") or raw.startswith("mcp/"):
+        parts = [p for p in raw[4:].replace(":", "/").split("/") if p]
+        provider = parts[0] if parts else "unknown"
+        tool = parts[1] if len(parts) > 1 else "call"
+        return f"tools/mcp/{_slug(provider)}/{_slug(tool)}"
+    return f"tools/{_slug(raw)}"
+
+
+def _slug(value: str) -> str:
+    """Keep a tool name usable as one path segment."""
+    return value.replace("/", "-").replace("__", "-").strip() or "unknown"
 
 
 def iso_to_utc(ts: str | None) -> datetime | None:
@@ -221,9 +248,10 @@ class ContextReplay:
         return w
 
     def tool_weights(self) -> dict[str, float]:
+        """Output volume per tool, used to attribute a turn's tokens to its calls."""
         w: dict[str, float] = {}
         for i in self.items:
-            if i.category == "tool_outputs" and i.tool:
+            if i.tool:
                 w[i.tool] = w.get(i.tool, 0.0) + max(i.chars, 0)
         return w
 
@@ -409,8 +437,9 @@ def parse_session_file(
 
             if agent_chars:
                 replay.append(CtxItem(entry_id, "agent_messages", agent_chars))
-            if call_chars:
-                replay.append(CtxItem(entry_id, "tool_calls", call_chars))
+            for _cid, cname, cn in calls:
+                if cn:
+                    replay.append(CtxItem(entry_id, tool_category(cname), cn, tool=cname))
 
             usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
             inp = int(usage.get("input") or 0)
@@ -516,7 +545,7 @@ def parse_session_file(
             chars, images = _text_of(msg.get("content"))
             name = msg.get("toolName") or "unknown"
             total_chars = chars + images * 1600
-            replay.append(CtxItem(entry_id, "tool_outputs", total_chars, tool=name))
+            replay.append(CtxItem(entry_id, tool_category(name), total_chars, tool=name))
             cid = str(msg.get("toolCallId") or "")
             holder = pending_calls.pop(cid, None)
             if holder is not None:

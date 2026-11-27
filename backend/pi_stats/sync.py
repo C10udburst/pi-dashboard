@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .db import json_dump, now
-from .discovery import DiscoveredFile, decode_encoded_dir, discover_files
+from .discovery import DiscoveredFile, decode_encoded_dir, discover_files, root_short_label
 from .model_registry import ingest_model_configs
 from .parser import ParsedSession, PriceSample, parse_session_file
 from .price_sources import DEFAULT_URLS, FetchResult, refresh
@@ -109,6 +109,7 @@ def _existing_state(conn: sqlite3.Connection) -> dict[str, tuple[float, int, str
 
 def _delete_session(conn: sqlite3.Connection, session_uuid: str) -> None:
     conn.execute("DELETE FROM events WHERE session_uuid = ?", (session_uuid,))
+    conn.execute("DELETE FROM session_context_category WHERE session_uuid = ?", (session_uuid,))
     conn.execute("DELETE FROM session_context_composition WHERE session_uuid = ?", (session_uuid,))
     conn.execute("DELETE FROM sessions WHERE session_uuid = ?", (session_uuid,))
 
@@ -116,20 +117,22 @@ def _delete_session(conn: sqlite3.Connection, session_uuid: str) -> None:
 def write_session(conn: sqlite3.Connection, dfile: DiscoveredFile, parsed: ParsedSession) -> None:
     """Replace one session's rows atomically (caller owns the transaction)."""
     resolved = parsed.resolved_disk_path or decode_encoded_dir(dfile.encoded_path)
+    source_label = root_short_label(dfile.source_root)
     session_uuid = parsed.session_uuid
     _delete_session(conn, session_uuid)
 
     conn.execute(
-        """INSERT INTO sessions (session_uuid, agent_name, source_root, encoded_path,
-               resolved_disk_path, llm_gateway, primary_model, title, started_at, ended_at,
-               started_date, turn_count, user_turn_count, tool_call_count, input_tokens,
-               output_tokens, cache_read_tokens, cache_write_tokens, total_tokens, cost_usd,
-               first_file, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO sessions (session_uuid, agent_name, source_root, source_label,
+               encoded_path, resolved_disk_path, llm_gateway, primary_model, title,
+               started_at, ended_at, started_date, turn_count, user_turn_count,
+               tool_call_count, input_tokens, output_tokens, cache_read_tokens,
+               cache_write_tokens, total_tokens, cost_usd, first_file, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             session_uuid,
             dfile.agent_name,
             dfile.source_root,
+            source_label,
             dfile.encoded_path,
             resolved,
             parsed.llm_gateway,
@@ -162,6 +165,7 @@ def write_session(conn: sqlite3.Connection, dfile: DiscoveredFile, parsed: Parse
             e.model,
             e.llm_gateway,
             dfile.agent_name,
+            source_label,
             resolved,
             e.input_tokens,
             e.output_tokens,
@@ -182,27 +186,25 @@ def write_session(conn: sqlite3.Connection, dfile: DiscoveredFile, parsed: Parse
     if event_rows:
         conn.executemany(
             """INSERT INTO events (session_uuid, timestamp, date_bucket, event_type, role,
-                   model, llm_gateway, agent_name, resolved_disk_path, input_tokens,
-                   output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, tool_name,
-                   is_error, args_chars, result_chars, duration_ms, attributed_tokens,
-                   attributed_cost_usd, cost_source)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   model, llm_gateway, agent_name, source_label, resolved_disk_path,
+                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                   cost_usd, tool_name, is_error, args_chars, result_chars, duration_ms,
+                   attributed_tokens, attributed_cost_usd, cost_source)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             event_rows,
         )
 
     c = parsed.composition
     conn.execute(
-        """INSERT INTO session_context_composition (session_uuid, agent_name, model, llm_gateway,
+        """INSERT INTO session_context_composition (session_uuid, agent_name, source_label,
+               model, llm_gateway,
                resolved_disk_path, session_date, max_context_limit, peak_total_tokens,
-               peak_prompt_tokens, avg_turn_tokens, avg_prompt_tokens, peak_system_prompt,
-               peak_agents_md, peak_injected_context, peak_user_messages, peak_agent_messages,
-               peak_tool_calls, peak_tool_outputs, avg_system_prompt, avg_agents_md,
-               avg_injected_context, avg_user_messages, avg_agent_messages, avg_tool_calls,
-               avg_tool_outputs, peak_tool_outputs_json, avg_tool_outputs_json, turns_with_usage)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               peak_prompt_tokens, avg_turn_tokens, avg_prompt_tokens, turns_with_usage)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             session_uuid,
             dfile.agent_name,
+            source_label,
             parsed.primary_model,
             parsed.llm_gateway,
             resolved,
@@ -212,25 +214,19 @@ def write_session(conn: sqlite3.Connection, dfile: DiscoveredFile, parsed: Parse
             c.peak_prompt_tokens,
             c.avg_turn_tokens,
             c.avg_prompt_tokens,
-            c.peak.get("system_prompt", 0),
-            c.peak.get("agents_md", 0),
-            c.peak.get("injected_context", 0),
-            c.peak.get("user_messages", 0),
-            c.peak.get("agent_messages", 0),
-            c.peak.get("tool_calls", 0),
-            c.peak.get("tool_outputs", 0),
-            c.avg.get("system_prompt", 0.0),
-            c.avg.get("agents_md", 0.0),
-            c.avg.get("injected_context", 0.0),
-            c.avg.get("user_messages", 0.0),
-            c.avg.get("agent_messages", 0.0),
-            c.avg.get("tool_calls", 0.0),
-            c.avg.get("tool_outputs", 0.0),
-            json_dump({k: int(v) for k, v in sorted(c.peak_tool_outputs.items(), key=lambda kv: -kv[1])[:24]}),
-            json_dump({k: round(float(v), 3) for k, v in sorted(c.avg_tool_outputs.items(), key=lambda kv: -kv[1])[:24]}),
             c.turns_with_usage,
         ),
     )
+    # category paths of any depth: fixed categories, tools/{tool}, tools/mcp/{server}/{tool}
+    paths = sorted({*c.peak, *c.avg})
+    if paths:
+        conn.executemany(
+            """INSERT INTO session_context_category (session_uuid, category, peak_tokens, avg_tokens)
+               VALUES (?,?,?,?) ON CONFLICT(session_uuid, category) DO UPDATE SET
+                   peak_tokens=excluded.peak_tokens, avg_tokens=excluded.avg_tokens""",
+            [(session_uuid, path, float(c.peak.get(path, 0)), float(c.avg.get(path, 0.0)))
+             for path in paths],
+        )
 
     conn.execute(
         """INSERT INTO parsed_files (file_path, source_root, agent_name, encoded_path,

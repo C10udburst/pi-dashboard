@@ -44,7 +44,8 @@ def test_health_reports_counts_and_roots(client):
 def test_filters_catalogue_lists_facets_and_dates(client):
     body = get_json(client, "/api/filters")
     assert {"agents", "gateways", "models", "paths", "min_date", "max_date"} <= set(body)
-    assert body["agents"][0]["value"] == "agent"
+    # agent names repeat across roots, so the facet is the composite root/agent
+    assert body["agents"][0]["value"] == "pi/agent"
     assert body["models"][0]["value"] == "test-model"
     assert body["paths"][0]["value"] == "/home/dev/project"
     assert body["min_date"] == "2026-01-05"
@@ -74,6 +75,64 @@ def test_timeseries_supports_grouping_and_dense_axis(client):
     assert keys == {"bash", "read"}
 
 
+def test_agents_are_keyed_by_root_and_agent_name(client):
+    rows = get_json(client, "/api/tables/agents")["rows"]
+    assert [r["key"] for r in rows] == ["pi/agent"]
+    # the label keeps the root prefix; it is part of the identity
+    assert rows[0]["label"] == "pi/agent"
+
+
+def test_model_rows_keep_the_full_provider_qualified_id(client):
+    rows = get_json(client, "/api/tables/models")["rows"]
+    assert rows and all(row["label"] == row["key"] for row in rows)
+
+
+def test_agent_filter_accepts_composite_and_bare_names(client):
+    composite = get_json(client, "/api/stats/summary", {"agent": "pi/agent"})
+    bare = get_json(client, "/api/stats/summary", {"agent": "agent"})
+    unmatched = get_json(client, "/api/stats/summary", {"agent": "omp/agent"})
+    assert composite["sessions"]["value"] == 1
+    assert bare["sessions"]["value"] == 1
+    assert unmatched["sessions"]["value"] == 0
+
+
+def test_timeseries_group_by_agent_uses_the_composite_key(client):
+    body = get_json(client, "/api/stats/timeseries", {"metrics": "messages", "group_by": "agent"})
+    keys = {s["key"] for block in body["metrics"].values() for s in block["series"]}
+    assert keys == {"pi/agent"}
+
+
+def test_context_composition_accepts_date_filters(client):
+    # session_context_composition stores session_date, not date_bucket
+    body = get_json(client, "/api/stats/context-composition", {
+        "start_date": "2026-01-01", "end_date": "2026-12-31",
+        "mode": "avg_turn", "include_headroom": "true",
+    })
+    assert body["sessions"] == 1
+    assert body["categories"]
+    peak = get_json(client, "/api/stats/context-composition", {
+        "start_date": "2026-01-01", "end_date": "2026-12-31", "mode": "peak_session",
+    })
+    assert peak["mode"] == "peak_session"
+
+
+def test_parallel_requests_do_not_share_a_sqlite_handle(client):
+    """A dashboard fires a dozen cards at once; one connection per thread only."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    metrics = ["tokens", "cost", "tool_calls", "messages", "cache_hit_rate",
+               "tool_error_rate", "input_tokens", "output_tokens", "sessions",
+               "llm_duration_avg", "tool_duration_avg", "cache_read_tokens"]
+
+    def fetch(metric: str) -> int:
+        return client.get("/api/stats/timeseries", params={"metrics": metric}).status_code
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        codes = list(pool.map(fetch, metrics))
+
+    assert codes == [200] * len(metrics)
+
+
 def test_unknown_metric_is_a_clear_422(client):
     r = client.get("/api/stats/timeseries", params={"metrics": "made_up"})
     assert r.status_code == 422
@@ -95,10 +154,18 @@ def test_context_composition_modes_and_tool_children(client):
     assert avg["sessions"] == 1 and peak["sessions"] == 1
     keys = {c["key"] for c in peak["categories"]}
     assert "unused_headroom" in keys
-    avg_tools = next(c for c in avg["categories"] if c["key"] == "tool_outputs")
-    assert {child["label"] for child in avg_tools["children"]} == {"bash", "read"}
-    assert all(child["calls"] > 0 for child in avg_tools["children"])
-    assert sum(c["tokens"] for c in peak["categories"] if c["key"] != "unused_headroom") > 0
+    by_key = {c["key"]: c for c in avg["categories"]}
+    # tools form a group whose children are the individual tools
+    assert by_key["tools"]["depth"] == 0
+    assert {k for k in by_key if k.startswith("tools/")} == {"tools/bash", "tools/read"}
+    assert by_key["tools/bash"]["parent"] == "tools"
+    assert by_key["tools/bash"]["calls"] == 1 and by_key["tools/read"]["calls"] == 1
+    # a parent carries everything below it
+    assert by_key["tools"]["tokens"] == pytest.approx(
+        by_key["tools/bash"]["tokens"] + by_key["tools/read"]["tokens"], abs=0.05
+    )
+    assert sum(c["tokens"] for c in peak["categories"]
+               if c["key"] != "unused_headroom" and c["depth"] == 0) > 0
     assert peak["context_limit"] > 0
 
 
@@ -138,11 +205,31 @@ def test_filters_narrow_every_endpoint(client):
                     )["metrics"]["tool_calls"]["total"] == 0
 
 
+def test_sessions_endpoint_honours_date_and_facet_filters(client):
+    # `sessions` stores started_date, so the shared filter vocabulary needs a remap
+    body = get_json(client, "/api/sessions", {"start_date": "2026-01-01", "end_date": "2026-12-31"})
+    assert body["total"] == 1
+    assert body["rows"][0]["agent_label"] == "pi/agent"
+    assert get_json(client, "/api/sessions", {"start_date": "2026-02-01"})["total"] == 0
+    assert get_json(client, "/api/sessions", {"agent": "pi/agent"})["total"] == 1
+    assert get_json(client, "/api/sessions", {"agent": "omp/agent"})["total"] == 0
+
+
 def test_sync_endpoint_returns_stats(client):
     r = client.post("/api/sync")
     assert r.status_code == 200
     body = r.json()
     assert body["scanned"] == 1 and body["skipped"] == 1
+
+
+def test_pricing_reports_catalog_state_shape(client):
+    body = get_json(client, "/api/pricing")
+    catalog = body["catalog"]
+    assert set(catalog) == {"synced_at", "sources", "errors", "prices", "models"}
+    # this suite never reaches the network, so the honest answer is "never fetched"
+    assert catalog["synced_at"] is None
+    assert catalog["sources"] == []
+    assert catalog["errors"] == []
 
 
 def test_pricing_crud_keeps_manual_priority(client):
@@ -186,3 +273,32 @@ def test_static_bundle_is_served_from_the_same_process(tmp_path, session_dir):
         assert c.get("/api/health").status_code == 200
         # an unknown path that could escape the bundle still cannot read files
         assert c.get("/../../etc/passwd").status_code in (404, 200, 400)
+
+
+def test_group_by_tool_reports_attributed_usage(client):
+    body = get_json(client, "/api/stats/timeseries",
+                    {"metrics": "tokens,cost", "group_by": "tool"})
+    tokens = body["metrics"]["tokens"]
+    assert tokens["note"] is None
+    assert any(v > 0 for s in tokens["series"] for v in s["data"])
+    assert "bash" in {s["key"] for s in tokens["series"]}
+    # cost follows the same attributed column; this fixture's model is unpriced,
+    # so the honest answer is a split that exists and sums to zero
+    cost = body["metrics"]["cost"]
+    assert cost["note"] is None
+    assert {s["key"] for s in cost["series"]} == {s["key"] for s in tokens["series"]}
+
+
+def test_group_by_tool_says_when_a_metric_cannot_be_split(client):
+    body = get_json(client, "/api/stats/timeseries",
+                    {"metrics": "input_tokens", "group_by": "tool"})
+    metric = body["metrics"]["input_tokens"]
+    assert metric["series"] == []
+    assert "attributed" in metric["note"]
+    # the window total is still the real one, just not splittable
+    assert metric["total"] > 0
+
+
+def test_compactions_are_counted(client):
+    body = get_json(client, "/api/stats/timeseries", {"metrics": "compactions"})
+    assert body["metrics"]["compactions"]["total"] == 1

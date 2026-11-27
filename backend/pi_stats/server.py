@@ -16,11 +16,12 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .config import Settings
-from .db import bootstrap
+from .db import Database
 from .model_registry import get_gateway_labels
 from .pricing import PRIORITY_MANUAL, PricingRecord, upsert_all
 from .query import (
     DIMENSIONS,
+    SESSION_TABLE_COLUMNS,
     Filters,
     available_filters,
     context_composition,
@@ -56,7 +57,7 @@ def run_sync(app: FastAPI, *, force: bool = False, refresh_catalogs: bool | None
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
-    conn = bootstrap(settings.db_path)
+    conn = Database(settings.db_path)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -76,6 +77,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             if scheduler is not None:
                 scheduler.shutdown()
+            conn.close()
 
     app = FastAPI(
         title="pi & omp agent analytics",
@@ -193,6 +195,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         order: str = Query("desc", pattern="^(asc|desc)$"),
         bucket: str = Query("day", pattern="^(day|week|month)$"),
         limit: int = Query(0, ge=0, le=1000),
+        offset: int = Query(0, ge=0),
         start_date: str | None = None,
         end_date: str | None = None,
         agent: str | None = None,
@@ -206,7 +209,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         f = Filters.parse(start_date, end_date, agent, gateway, model, path)
         return dimension_table(conn, dimension, f,
                                sort_by=sort_by, order=order, bucket=bucket,
-                               limit=limit or None)
+                               limit=limit or None, offset=offset)
 
     @app.get("/api/sessions")
     def sessions(
@@ -220,13 +223,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         path: str | None = None,
     ) -> dict:
         """Recent sessions, newest first (lightweight drill-down list)."""
-        clause, params = where(Filters.parse(start_date, end_date, agent, gateway, model, path),
-                               alias="s")
+        clause, params = where(
+            Filters.parse(start_date, end_date, agent, gateway, model, path),
+            alias="s",
+            columns=SESSION_TABLE_COLUMNS,
+        )
         total = conn.execute(
             f"SELECT COUNT(*) AS n FROM sessions s WHERE {clause or '1=1'}", params
         ).fetchone()["n"]
         rows = conn.execute(
-            f"""SELECT s.session_uuid, s.agent_name, s.source_root, s.resolved_disk_path,
+            f"""SELECT s.session_uuid, s.agent_name, s.source_root, s.source_label,
+                       s.resolved_disk_path,
                        s.llm_gateway, s.primary_model, s.title, s.started_at, s.ended_at,
                        s.turn_count, s.user_turn_count, s.tool_call_count, s.total_tokens,
                        s.cost_usd
@@ -234,8 +241,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ORDER BY s.started_at DESC LIMIT ? OFFSET ?""",
             [*params, limit, offset],
         ).fetchall()
-        return {"total": total, "limit": limit, "offset": offset,
-                "rows": [dict(r) for r in rows]}
+        out = []
+        for r in rows:
+            row = dict(r)
+            row["agent_label"] = (
+                f"{row['source_label']}/{row['agent_name']}" if row.get("source_label")
+                else row["agent_name"]
+            )
+            out.append(row)
+        return {"total": total, "limit": limit, "offset": offset, "rows": out}
 
     @app.post("/api/sync")
     def trigger_sync(force: bool = False, refresh_catalogs: bool | None = None) -> dict:
@@ -332,16 +346,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _catalog_state(conn: sqlite3.Connection) -> dict:
+    """Public shape of the price-catalogue bookkeeping (meta keys stay internal)."""
     import json
 
-    out: dict[str, Any] = {}
-    for key in ("pricing_catalog_sources", "pricing_catalog_errors",
-                "pricing_catalog_synced_at"):
+    def meta(key: str, fallback):
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         if row is None:
-            continue
+            return fallback
         try:
-            out[key] = json.loads(row["value"])
+            return json.loads(row["value"])
         except json.JSONDecodeError:
-            out[key] = row["value"]
-    return out
+            return row["value"]
+
+    return {
+        "synced_at": meta("pricing_catalog_synced_at", None),
+        "sources": meta("pricing_catalog_sources", []),
+        "errors": meta("pricing_catalog_errors", []),
+        "prices": conn.execute("SELECT COUNT(*) FROM model_pricing").fetchone()[0],
+        "models": conn.execute("SELECT COUNT(*) FROM model_info").fetchone()[0],
+    }

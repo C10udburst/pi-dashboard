@@ -78,7 +78,7 @@ def test_system_prompt_survives_compaction(session_dir, pricing):
     # system prompt plus project rules; only the transcript was collapsed.
     assert parsed.composition.peak["system_prompt"] > 0
     assert parsed.composition.peak["agents_md"] > 0
-    assert parsed.composition.peak["tool_outputs"] == 0     # results were compacted away
+    assert not any(k.startswith("tools/") for k, v in parsed.composition.peak.items() if v)
     assert parsed.composition.peak["injected_context"] > 0  # the summary took their place
 
 
@@ -129,3 +129,61 @@ def test_unpriced_model_reports_unknown_source(tmp_path, pricing):
     parsed = parse_session_file(f, pricing)
     assert parsed.cost_usd == 0.0
     assert parsed.events[0].cost_source == "unknown"
+
+
+def test_tool_context_paths_name_the_tool(session_dir, pricing):
+    path = next(session_dir.glob("*/sessions/*/*.jsonl"))
+    parsed = parse_session_file(path, pricing)
+    tools = {k: v for k, v in parsed.composition.avg.items() if k.startswith("tools/")}
+
+    assert set(tools) == {"tools/bash", "tools/read"}
+    assert all(v > 0 for v in tools.values())
+
+
+def test_mcp_calls_nest_under_their_server(tmp_path, pricing):
+    """`mcp__{server}__{tool}` becomes `tools/mcp/{server}/{tool}`."""
+    from conftest import assistant_msg, line, text_block, tool_call, usage
+
+    root = tmp_path / ".pi" / "agent" / "sessions" / "--home-dev-project--"
+    root.mkdir(parents=True)
+    log = [
+        line(type="session", version=3, id="sess-mcp",
+             timestamp="2026-01-05T10:00:00.000Z", cwd="/home/dev/project"),
+        assistant_msg(ts="2026-01-05T10:00:01.000Z", mid="a1",
+                      content=[tool_call("m1", "mcp__organizeer__list_tasks", {"q": "today"}),
+                               tool_call("m2", "mcp__context7__resolve-library-id",
+                                         {"libraryName": "preact"}),
+                               tool_call("b1", "bash", {"command": "pwd"})],
+                      use=usage(inp=500, out=30)),
+        line(type="message", id="r1", parentId="a1", timestamp="2026-01-05T10:00:02.000Z",
+             message={"role": "toolResult", "toolCallId": "m1",
+                      "toolName": "mcp__organizeer__list_tasks",
+                      "content": [text_block("T" * 600)], "isError": False, "durationMs": 40}),
+        line(type="message", id="r2", parentId="r1", timestamp="2026-01-05T10:00:02.100Z",
+             message={"role": "toolResult", "toolCallId": "m2",
+                      "toolName": "mcp__context7__resolve-library-id",
+                      "content": [text_block("C" * 300)], "isError": False, "durationMs": 90}),
+        line(type="message", id="r3", parentId="r2", timestamp="2026-01-05T10:00:02.200Z",
+             message={"role": "toolResult", "toolCallId": "b1", "toolName": "bash",
+                      "content": [text_block("/home/dev/project")], "isError": False,
+                      "durationMs": 5}),
+    ]
+    path = root / "2026-01-05T10-00-00-000Z_sess-mcp.jsonl"
+    path.write_text("\n".join(log) + "\n", encoding="utf-8")
+
+    parsed = parse_session_file(path, pricing)
+    tools = {k: v for k, v in parsed.composition.peak.items() if k.startswith("tools/")}
+
+    assert set(tools) == {
+        "tools/mcp/organizeer/list_tasks",
+        "tools/mcp/context7/resolve-library-id",
+        "tools/bash",
+    }
+    # a prompt's split follows what was in context at that turn, so the ordering
+    # here is the argument size: context7 25 chars > bash 18 > organizeer 13
+    assert (tools["tools/mcp/context7/resolve-library-id"] > tools["tools/bash"]
+            > tools["tools/mcp/organizeer/list_tasks"] > 0)
+    # results stay keyed by the verbatim tool name for the per-tool breakdown
+    assert set(parsed.composition.avg_tool_outputs) == {
+        "mcp__organizeer__list_tasks", "mcp__context7__resolve-library-id", "bash",
+    }

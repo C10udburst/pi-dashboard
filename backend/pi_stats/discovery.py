@@ -39,6 +39,16 @@ def source_root_label(root: Path) -> str:
     return name if name.startswith(".") else str(root)
 
 
+def root_short_label(source_root: str) -> str:
+    """`/.pi` -> `pi`, `/srv/logs/.omp` -> `omp`: the word used in agent ids.
+
+    Agent names alone collide across roots (`agent` exists under both ~/.pi and
+    ~/.omp), so tables key rows as `pi/agent`, `omp/agent`, `pi/web`.
+    """
+    name = source_root.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return name.lstrip(".") or name
+
+
 def find_session_dirs(root: Path) -> list[tuple[str, Path]]:
     """Return (agent_name, sessions dir) pairs found below `root`."""
     out: list[tuple[str, Path]] = []

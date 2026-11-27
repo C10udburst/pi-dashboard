@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from .db import CATEGORIES
+from .parser import tool_category
 
 WEEK_FMT = "%Y-W%V"
 
@@ -47,24 +48,51 @@ class Filters:
         )
 
 
-def where(f: Filters, alias: str = "e") -> tuple[str, list]:
+def agent_key(alias: str = "e") -> str:
+    """`pi/agent`, `omp/agent`, `pi/web`: agent names repeat across roots."""
+    return (
+        f"CASE WHEN {alias}.source_label <> ''"
+        f" THEN {alias}.source_label || '/' || {alias}.agent_name"
+        f" ELSE {alias}.agent_name END"
+    )
+
+
+def where(f: Filters, alias: str = "e", columns: dict[str, str] | None = None) -> tuple[str, list]:
+    """Filter SQL for an events-shaped table.
+
+    `columns` remaps the filter's column onto a differently named one, so the
+    session-grain tables (`session_context_composition` stores `session_date`)
+    share one filter vocabulary with `events`.
+    """
+    remap = columns or {}
+
+    def col(name: str) -> str:
+        return f"{alias}.{remap.get(name, name)}"
+
     clauses: list[str] = []
     params: list = []
     if f.start_date:
-        clauses.append(f"{alias}.date_bucket >= ?")
+        clauses.append(f"{col('date_bucket')} >= ?")
         params.append(f.start_date)
     if f.end_date:
-        clauses.append(f"{alias}.date_bucket <= ?")
+        clauses.append(f"{col('date_bucket')} <= ?")
         params.append(f.end_date)
+    if f.agents:
+        placeholders = ",".join("?" * len(f.agents))
+        # accept either the composite `pi/agent` or a bare `agent`
+        clauses.append(
+            f"({agent_key(alias)} IN ({placeholders}) OR {col('agent_name')} IN ({placeholders}))"
+        )
+        params.extend(f.agents)
+        params.extend(f.agents)
     for column, values in (
-        ("agent_name", f.agents),
         ("llm_gateway", f.gateways),
         ("model", f.models),
         ("resolved_disk_path", f.paths),
     ):
         if values:
             placeholders = ",".join("?" * len(values))
-            clauses.append(f"{alias}.{column} IN ({placeholders})")
+            clauses.append(f"{col(column)} IN ({placeholders})")
             params.extend(values)
     return (" AND ".join(clauses), params)
 
@@ -81,7 +109,16 @@ class Metric:
     unit: str = "count"  # count | tokens | usd | ms | percent
     denominator: str | None = None  # for percent metrics (SQL aggregate)
     groupable: bool = True
+    # Usage is logged per assistant turn but attributed to the tool calls it made;
+    # when grouping by tool, the attributed columns are the only honest source.
+    tool_expr: str | None = None
+    tool_denominator: str | None = None
 
+
+# Filter vocabulary is shared, but the session-grain tables spell their date
+# column differently; without this remap a date filter breaks them.
+SESSION_CONTEXT_COLUMNS = {"date_bucket": "session_date"}
+SESSION_TABLE_COLUMNS = {"date_bucket": "started_date"}
 
 _ALL = "1=1"
 _MESSAGE = "e.event_type = 'message'"
@@ -100,7 +137,8 @@ METRICS: dict[str, Metric] = {
         Metric("assistant_messages", "Assistant messages", "COUNT(*)", _ASSISTANT),
         Metric("tokens", "Total tokens",
                "COALESCE(SUM(e.input_tokens + e.output_tokens + e.cache_read_tokens"
-               " + e.cache_write_tokens), 0)", _MESSAGE, "tokens"),
+               " + e.cache_write_tokens), 0)", _MESSAGE, "tokens",
+               tool_expr="COALESCE(SUM(e.attributed_tokens), 0)"),
         Metric("input_tokens", "Input tokens", "COALESCE(SUM(e.input_tokens), 0)",
                _MESSAGE, "tokens"),
         Metric("output_tokens", "Output tokens", "COALESCE(SUM(e.output_tokens), 0)",
@@ -112,7 +150,11 @@ METRICS: dict[str, Metric] = {
         Metric("cache_hit_rate", "Cache hit rate", "COALESCE(SUM(e.cache_read_tokens), 0)",
                _MESSAGE, "percent",
                "COALESCE(SUM(e.input_tokens + e.cache_read_tokens + e.cache_write_tokens), 0)"),
-        Metric("cost", "Cost", "COALESCE(SUM(e.cost_usd), 0)", _MESSAGE, "usd"),
+        Metric("cost", "Cost", "COALESCE(SUM(e.cost_usd), 0)", _MESSAGE, "usd",
+               tool_expr="COALESCE(SUM(e.attributed_cost_usd), 0)"),
+        # Compaction summariser calls are stored as usage rows carrying role='compaction'
+        # (they bill like any other turn), so the metric filters on the role.
+        Metric("compactions", "Compactions", "COUNT(*)", "e.role = 'compaction'"),
         Metric("sessions", "Active sessions", "COUNT(DISTINCT e.session_uuid)", _ALL),
         Metric("tool_duration_avg", "Tool duration (avg)",
                "COALESCE(AVG(NULLIF(e.duration_ms, 0)), 0)", f"{_TOOL} AND e.duration_ms > 0", "ms",
@@ -134,7 +176,7 @@ GROUPS: dict[str, tuple[str, str]] = {
     "gateway": ("e.llm_gateway", "llm_gateway"),
     "tool": ("e.tool_name", "tool_name"),
     "role": ("e.role", "role"),
-    "agent": ("e.agent_name", "agent_name"),
+    "agent": (agent_key("e"), "agent_key"),
     "path": ("e.resolved_disk_path", "resolved_disk_path"),
 }
 
@@ -203,7 +245,12 @@ def timeseries(
     group_by: str = "none",
     top: int = 10,
 ) -> dict:
-    """Per-bucket values for each metric, optionally split by a dimension."""
+    """Per-bucket values for each metric, optionally split by a dimension.
+
+    The axis always spans the requested window, even when nothing was logged in
+    it, so a calendar heatmap of "last 7 days" draws seven cells instead of
+    collapsing onto the newest day that has data.
+    """
     base_sql, base_params = where(f)
     mode = bucket if bucket in BUCKET_FORMATS else "day"
     group_col, _ = GROUPS.get(group_by, GROUPS["none"])
@@ -219,13 +266,20 @@ def timeseries(
         metric = METRICS.get(key)
         if metric is None:
             continue
-        cond = metric.condition
+        expr, denom, cond, unattributable = _metric_view(metric, group_by)
         sql_cond = f"{base_sql} AND {cond}" if base_sql else cond
+        overall = _metric_total(conn, base_sql, base_params, metric)
+        if unattributable:
+            # Honest empty state instead of a chart full of zeros.
+            out[key] = {"key": key, "label": metric.label, "unit": metric.unit,
+                        "group_by": group_by, "total": overall,
+                        "note": unattributable, "series": []}
+            continue
         if group_col is None or not metric.groupable:
             rows = conn.execute(
                 f"""SELECT {bucketize(mode)} AS b,
-                           {metric.expr} AS v,
-                           {metric.denominator or '0'} AS d
+                           {expr} AS v,
+                           {denom or '0'} AS d
                     FROM events e WHERE {sql_cond} GROUP BY b""",
                 base_params,
             ).fetchall()
@@ -236,17 +290,17 @@ def timeseries(
                 "label": metric.label,
                 "unit": metric.unit,
                 "group_by": None if group_col is None or not metric.groupable else group_by,
-                "total": _metric_total(conn, base_sql, base_params, metric),
+                "note": None,
+                "total": overall,
                 "series": [{"key": "all", "label": metric.label,
-                            "total": series_total(metric, values,
-                                                  _metric_total(conn, base_sql, base_params, metric)),
+                            "total": series_total(metric, values, overall),
                             "data": values}],
             }
             continue
 
         rows = conn.execute(
             f"""SELECT {bucketize(mode)} AS b, {group_col} AS k,
-                       {metric.expr} AS v, {metric.denominator or '0'} AS d
+                       {expr} AS v, {denom or '0'} AS d
                 FROM events e WHERE {sql_cond} AND {group_col} IS NOT NULL
                 GROUP BY b, k""",
             base_params,
@@ -277,10 +331,35 @@ def timeseries(
             "label": metric.label,
             "unit": metric.unit,
             "group_by": group_by,
-            "total": _metric_total(conn, base_sql, base_params, metric),
+            "note": None,
+            "total": overall,
             "series": series,
         }
     return {"bucket": mode, "buckets": axis, "metrics": out}
+
+
+def _metric_view(metric: Metric, group_by: str) -> tuple[str, str | None, str, str | None]:
+    """(expression, denominator, row condition, note) for one metric under a grouping.
+
+    Tokens and cost are logged on assistant turns; the per-tool columns hold what
+    the parser attributed to each call. Metrics without an attributed form simply
+    cannot be split by tool, so they say so instead of plotting zeros.
+    """
+    if group_by == "tool":
+        if metric.tool_expr:
+            return metric.tool_expr, metric.tool_denominator, _TOOL, None
+        if metric.condition != _TOOL:
+            return metric.expr, metric.denominator, metric.condition, (
+                "this metric is logged per assistant turn and cannot be attributed "
+                "to a single tool")
+    return metric.expr, metric.denominator, metric.condition, None
+
+
+def metric_capability(metric: Metric) -> dict:
+    """What the UI may offer for a metric: a split chip that would return nothing
+    is worse than no chip at all."""
+    return {"key": metric.key, "label": metric.label, "unit": metric.unit,
+            "groupable": metric.groupable, "tool_groupable": bool(metric.tool_expr)}
 
 
 def series_total(metric: Metric, values: list[float], overall: float) -> float:
@@ -300,6 +379,7 @@ def _metric_value(metric: Metric, row) -> float:
 
 def _metric_total(conn: sqlite3.Connection, base_sql: str, base_params: list,
                   metric: Metric) -> float:
+    """Window total from the metric's own rows, independent of any grouping."""
     cond = metric.condition
     sql_cond = f"{base_sql} AND {cond}" if base_sql else cond
     denom = metric.denominator
@@ -383,13 +463,14 @@ DIMENSIONS: dict[str, tuple[str, str]] = {
     "models": ("e.model", _ASSISTANT),
     "gateways": ("e.llm_gateway", _ASSISTANT),
     "projects": ("e.resolved_disk_path", _ALL),
-    "agents": ("e.agent_name", _ALL),
+    "agents": (agent_key("e"), _ALL),
 }
 
 
 def dimension_table(conn: sqlite3.Connection, dimension: str, f: Filters,
                     *, sort_by: str = "calls", order: str = "desc",
-                    bucket: str = "day", limit: int | None = None) -> dict:
+                    bucket: str = "day", limit: int | None = None,
+                    offset: int = 0) -> dict:
     if dimension not in DIMENSIONS:
         raise KeyError(dimension)
     col, row_filter = DIMENSIONS[dimension]
@@ -462,7 +543,9 @@ def dimension_table(conn: sqlite3.Connection, dimension: str, f: Filters,
                        + int(r["cache_write_tokens"] or 0))
         items.append({
             "key": key,
-            "label": key.split("/")[-1] if dimension in ("models", "gateways") else key,
+            # ids stay verbatim: `openrouter/openrouter/free` is a different model
+            # from `free`, and operators read the provider prefix.
+            "label": key,
             "calls": calls,
             "call_share": round(calls / total_calls * 100.0, 2),
             "errors": errors,
@@ -491,13 +574,20 @@ def dimension_table(conn: sqlite3.Connection, dimension: str, f: Filters,
                 "result_chars", "result_per_call", "attributed_tokens", "attributed_cost",
                 "attributed_cost_share", "tokens", "cost", "cost_share", "cache_hit_rate",
                 "sessions", "avg_duration_ms", "p95_duration_ms", "last_used_at"}
-    sort_key = sort_by if sort_by in sortable else "calls"
+    # the UI calls the identity column "label"; the payload calls it "key"
+    sort_key = "key" if sort_by == "label" else sort_by
+    if sort_key not in sortable:
+        sort_key = "calls"
     items.sort(key=lambda d: (d[sort_key] is None, d[sort_key]),
                reverse=(order.lower() == "desc"))
-    if limit:
-        items = items[:limit]
+    # total_rows is the whole result; the page is a window into it, so the UI can
+    # page and still show shares that are relative to everything
+    total_rows = len(items)
+    start = max(offset, 0)
+    page = items[start:start + limit] if limit else items[start:]
     return {"dimension": dimension, "sort_by": sort_key, "order": order.lower(),
-            "buckets": axis, "total_rows": len(items), "rows": items}
+            "buckets": axis, "total_rows": total_rows, "offset": start,
+            "limit": limit or 0, "row_count": len(page), "rows": page}
 
 
 # --- context composition -----------------------------------------------------
@@ -510,10 +600,32 @@ CONTEXT_LABELS = {
     "agent_messages": "Agent messages",
     "tool_calls": "Tool call arguments",
     "tool_outputs": "Tool outputs",
+    "tools": "Tools",
+    "tools/mcp": "mcp",
 }
 
-_PEAK_COLS = {c: f"peak_{c}" for c in CATEGORIES}
-_AVG_COLS = {c: f"avg_{c}" for c in CATEGORIES}
+# always shown, even at zero, so the legend does not jump around
+FIXED_CATEGORIES = (
+    "system_prompt", "agents_md", "injected_context",
+    "user_messages", "agent_messages",
+)
+
+
+def _category_label(path: str) -> str:
+    if path in CONTEXT_LABELS:
+        return CONTEXT_LABELS[path]
+    return path.rsplit("/", 1)[-1]
+
+
+def _roll_up(values: dict[str, float]) -> dict[str, float]:
+    """Add every node's tokens to each of its ancestors."""
+    out = dict(values)
+    for path, amount in values.items():
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            parent = "/".join(parts[:i])
+            out[parent] = out.get(parent, 0.0) + amount
+    return out
 
 
 def context_composition(
@@ -523,93 +635,93 @@ def context_composition(
     mode: str = "avg_turn",
     include_headroom: bool = True,
 ) -> dict:
-    """Average context-window footprint across all matching sessions."""
-    cols = _AVG_COLS if mode != "peak_session" else _PEAK_COLS
-    select = ", ".join(
-        [f"AVG({cols[c]}) AS {c}" for c in CATEGORIES]
-        + ["AVG(avg_prompt_tokens) AS avg_prompt" if mode != "peak_session"
-           else "AVG(peak_prompt_tokens) AS avg_prompt",
-           "AVG(max_context_limit) AS context_limit",
-           "COUNT(*) AS sessions"]
-    )
-    base_sql, base_params = where(f, alias="s")
-    row = conn.execute(
-        f"""SELECT {select} FROM session_context_composition s
-            WHERE {base_sql or '1=1'}""",
+    """Context footprint per category path, averaged or peaked across sessions.
+
+    Categories are paths, so a tool's slice is visible per tool and, for MCP,
+    nested under its server: `tools/mcp/organizeer/list_tasks`.
+    """
+    value_col = "peak_tokens" if mode == "peak_session" else "avg_tokens"
+    base_sql, base_params = where(f, alias="s", columns=SESSION_CONTEXT_COLUMNS)
+
+    head = conn.execute(
+        f"""SELECT AVG(s.avg_prompt_tokens) AS avg_prompt,
+                   AVG(s.peak_prompt_tokens) AS peak_prompt,
+                   AVG(s.max_context_limit) AS context_limit,
+                   COUNT(*) AS sessions
+            FROM session_context_composition s WHERE {base_sql or '1=1'}""",
         base_params,
     ).fetchone()
 
-    values = {c: float(row[c] or 0.0) for c in CATEGORIES} if row else {c: 0.0 for c in CATEGORIES}
-    total = sum(values.values())
-    headroom = 0.0
-    limit = float(row["context_limit"] or 0.0) if row and row["context_limit"] else 0.0
-    prompt = float(row["avg_prompt"] or 0.0) if row else 0.0
-    if include_headroom and limit > total:
-        headroom = limit - total
+    own: dict[str, float] = {}
+    for r in conn.execute(
+        f"""SELECT c.category AS category, AVG(c.{value_col}) AS tokens
+            FROM session_context_category c
+            JOIN session_context_composition s ON s.session_uuid = c.session_uuid
+            WHERE {base_sql or '1=1'} GROUP BY c.category""",
+        base_params,
+    ).fetchall():
+        own[str(r["category"])] = float(r["tokens"] or 0.0)
 
-    children = _tool_output_children(conn, f, mode)
-    tool_total = sum(v["tokens"] for v in children.values())
-    categories = []
-    for key in CATEGORIES:
-        tokens = values[key]
-        entry = {
-            "key": key,
-            "label": CONTEXT_LABELS[key],
-            "tokens": round(tokens, 2),
-            "pct": round(tokens / total * 100.0, 2) if total else 0.0,
-        }
-        if key == "tool_outputs" and children:
-            entry["children"] = [
-                {"key": f"tool:{name}", "label": name, "tokens": round(v["tokens"], 2),
-                 "pct": round(v["tokens"] / tool_total * 100.0, 2) if tool_total else 0.0,
-                 "calls": v["calls"]}
-                for name, v in sorted(children.items(), key=lambda kv: -kv[1]["tokens"])
-            ]
-        categories.append(entry)
+    calls: dict[str, int] = {}
+    for name, count in _tool_call_counts(conn, f).items():
+        path = tool_category(name)
+        calls[path] = calls.get(path, 0) + count
+
+    tokens = _roll_up(own)
+    rolled_calls = {k: float(v) for k, v in _roll_up({k: float(v) for k, v in calls.items()}).items()}
+
+    has_tools = any(path.startswith("tools/") for path in tokens)
+    top = list(FIXED_CATEGORIES) + (["tools"] if has_tools else [])
+    total = sum(tokens.get(c, 0.0) for c in top)
+
+    limit = float(head["context_limit"] or 0.0) if head and head["context_limit"] else 0.0
+    prompt = float((head["peak_prompt"] if mode == "peak_session" else head["avg_prompt"]) or 0.0) if head else 0.0
+    headroom = limit - total if include_headroom and limit > total else 0.0
+    grand = total + headroom
+
+    def children_of(parent: str) -> list[str]:
+        prefix = f"{parent}/"
+        kids = [p for p in tokens if p.startswith(prefix)]
+        return sorted(kids, key=lambda p: (-tokens.get(p, 0.0), p))
+
+    entries: list[dict] = []
+
+    def emit(path: str) -> None:
+        value = tokens.get(path, 0.0)
+        if value <= 0 and path not in FIXED_CATEGORIES:
+            return  # an empty node says nothing and eats legend space
+        entries.append({
+            "key": path,
+            "segment": path.rsplit("/", 1)[-1],
+            "label": _category_label(path),
+            "parent": path.rsplit("/", 1)[0] if "/" in path else None,
+            "depth": path.count("/"),
+            "tokens": round(value, 2),
+            "pct": round(value / grand * 100.0, 2) if grand else 0.0,
+            "calls": int(rolled_calls.get(path, 0)),
+        })
+        for kid in children_of(path):
+            emit(kid)
+
+    for path in top:
+        emit(path)
+
     if headroom > 0:
-        grand = total + headroom
-        for entry in categories:
-            entry["pct"] = round(entry["tokens"] / grand * 100.0, 2) if grand else 0.0
-        categories.append({
-            "key": "unused_headroom", "label": "Unused headroom",
-            "tokens": round(headroom, 2),
-            "pct": round(headroom / grand * 100.0, 2) if grand else 0.0,
+        entries.append({
+            "key": "unused_headroom", "segment": "unused_headroom",
+            "label": "Unused headroom", "parent": None, "depth": 0,
+            "tokens": round(headroom, 2), "pct": round(headroom / grand * 100.0, 2) if grand else 0.0,
+            "calls": 0,
         })
 
     return {
         "mode": mode if mode in ("avg_turn", "peak_session") else "avg_turn",
-        "sessions": int(row["sessions"] or 0) if row else 0,
+        "sessions": int(head["sessions"] or 0) if head else 0,
         "mean_prompt_tokens": round(prompt, 2),
         "context_limit": round(limit, 0),
-        "total_tokens": round(total + headroom, 2),
+        "total_tokens": round(grand, 2),
         "used_tokens": round(total, 2),
-        "categories": categories,
-    }
-
-
-def _tool_output_children(conn: sqlite3.Connection, f: Filters, mode: str) -> dict[str, dict]:
-    """Merge the per-session tool breakdown into averaged sub-blocks."""
-    json_col = "avg_tool_outputs_json" if mode != "peak_session" else "peak_tool_outputs_json"
-    base_sql, base_params = where(f, alias="s")
-    counts = _tool_call_counts(conn, f)
-    acc: dict[str, float] = {}
-    seen = 0
-    for r in conn.execute(
-        f"""SELECT s.{json_col} AS j, COUNT(*) OVER () AS n
-            FROM session_context_composition s WHERE {base_sql or '1=1'}""",
-        base_params,
-    ).fetchall():
-        try:
-            data = json.loads(r["j"] or "{}")
-        except json.JSONDecodeError:
-            continue
-        seen += 1
-        for name, tokens in data.items():
-            acc[name] = acc.get(name, 0.0) + float(tokens or 0.0)
-    n = seen or 1
-    return {
-        name: {"tokens": tokens / n, "calls": counts.get(name, 0)}
-        for name, tokens in acc.items()
+        "categories": entries,
     }
 
 
@@ -637,6 +749,14 @@ def available_filters(conn: sqlite3.Connection) -> dict:
         ).fetchall()
         return [{"value": r["v"], "count": int(r["n"])} for r in rows]
 
+    def agents() -> list[dict]:
+        """Composite `pi/agent` keys: the same agent name exists in both roots."""
+        rows = conn.execute(
+            f"SELECT {agent_key('s')} AS v, COUNT(*) AS n FROM sessions s"
+            f" GROUP BY 1 ORDER BY n DESC"
+        ).fetchall()
+        return [{"value": r["v"], "count": int(r["n"])} for r in rows]
+
     span = conn.execute(
         "SELECT MIN(date_bucket) AS mn, MAX(date_bucket) AS mx FROM events"
     ).fetchone()
@@ -651,14 +771,13 @@ def available_filters(conn: sqlite3.Connection) -> dict:
     for g in gateways:
         g["label"] = labels.get(g["value"], g["value"])
     return {
-        "agents": distinct("agent_name"),
+        "agents": agents(),
         "gateways": gateways,
         "models": distinct("primary_model"),
         "paths": distinct("resolved_disk_path"),
         "min_date": span["mn"] if span else None,
         "max_date": span["mx"] if span else None,
         "gateway_labels": labels,
-        "metrics": [{"key": m.key, "label": m.label, "unit": m.unit,
-                     "groupable": m.groupable} for m in METRICS.values()],
+        "metrics": [metric_capability(m) for m in METRICS.values()],
         "groups": [k for k in GROUPS if k != "none"],
     }
