@@ -16,7 +16,7 @@ import {
 import { CanvasRenderer } from 'echarts/renderers';
 import type { Series } from './api';
 import type { TreeNode, TreemapNode } from './tree';
-import { fmtDate, fmtInt, fmtPct, formatValue } from './format';
+import { fmtBucket, fmtDate, fmtInt, fmtPct, formatValue } from './format';
 import { heatRamp, onThemeChange, palette, seriesColors, type Palette } from './theme';
 
 /** Public alias for the fully-resolved ECharts option objects this module builds. */
@@ -78,11 +78,24 @@ function calendarOption(
   meta: { label: string; unit: string; start?: string | null; end?: string | null },
   pal: Palette,
 ): Option {
-  const pairs: [string, number][] = [];
+  // The calendar holds one cell per day, so hourly buckets fold into theirs.
+  // Counts accumulate; a ratio averages the hours that logged a value, because
+  // ratios never add up to something a reader can trust.
+  const ratio = meta.unit === 'percent';
+  const cells = new Map<string, { sum: number; logged: number }>();
   buckets.forEach((bucket, index) => {
-    const value = values[index] ?? 0;
-    if (bucket && bucket.length === 10) pairs.push([bucket, value]);
+    const day = (bucket ?? '').slice(0, 10);
+    if (day.length !== 10) return;
+    const value = Number(values[index]) || 0;
+    const cell = cells.get(day) ?? { sum: 0, logged: 0 };
+    cell.sum += value;
+    if (value !== 0) cell.logged += 1;
+    cells.set(day, cell);
   });
+  const pairs = Array.from(cells, ([day, cell]): [string, number] => [
+    day,
+    ratio && cell.logged > 0 ? cell.sum / cell.logged : cell.sum,
+  ]).sort((a, b) => a[0].localeCompare(b[0]));
   const numeric = pairs.map((p) => p[1]).filter((v) => v > 0);
   const max = numeric.length ? Math.max(...numeric) : 1;
   const dates = pairs.map((p) => p[0]).sort();
@@ -272,7 +285,7 @@ function cartesianOption(
         fontSize: 10,
         fontFamily: MONO,
         hideOverlap: true,
-        formatter: (value: string) => (value.includes('-W') ? value : fmtDate(value)),
+        formatter: (value: string) => fmtBucket(value),
       },
     },
     yAxis: {

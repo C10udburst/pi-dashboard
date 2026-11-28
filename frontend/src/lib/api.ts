@@ -300,10 +300,13 @@ export const api = {
       if (!r.ok) throw new Error(`${r.status} ${await r.text().catch(() => '')}`);
       return (await r.json()) as { ok: boolean; deleted: number };
     }),
-  sync: () =>
-    fetch('/api/sync', { method: 'POST', headers: { accept: 'application/json' } })
-      .then(async (r) => {
-        if (!r.ok) throw new Error(`sync failed: ${r.status}`);
-        return (await r.json()) as Record<string, unknown>;
-      }),
+  /** `force` re-reads every session file instead of only the ones that changed. */
+  sync: (force = false) =>
+    fetch(`/api/sync${force ? '?force=true' : ''}`, {
+      method: 'POST',
+      headers: { accept: 'application/json' },
+    }).then(async (r) => {
+      if (!r.ok) throw new Error(`sync failed: ${r.status} ${(await r.text().catch(() => '')).slice(0, 160)}`);
+      return (await r.json()) as Record<string, unknown>;
+    }),
 };

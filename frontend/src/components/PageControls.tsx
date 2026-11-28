@@ -5,6 +5,7 @@ import type { Bucket } from './charts/MetricCard';
 export type { Bucket };
 
 const BUCKETS: { value: Bucket; label: string; title: string }[] = [
+  { value: 'hour', label: 'hour', title: 'one bucket per hour (UTC)' },
   { value: 'day', label: 'day', title: 'one bucket per day' },
   { value: 'week', label: 'week', title: 'ISO week buckets' },
   { value: 'month', label: 'month', title: 'monthly rollup' },

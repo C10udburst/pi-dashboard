@@ -20,6 +20,7 @@ from .db import Database
 from .model_registry import get_gateway_labels
 from .pricing import PRIORITY_MANUAL, PricingRecord, upsert_all
 from .query import (
+    BUCKET_PATTERN,
     DIMENSIONS,
     SESSION_TABLE_COLUMNS,
     Filters,
@@ -130,7 +131,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def stats_timeseries(
         request: Request,
         metrics: str = Query("tool_calls"),
-        bucket: str = Query("day", pattern="^(day|week|month)$"),
+        bucket: str = Query("day", pattern=BUCKET_PATTERN),
         group_by: str = Query("none"),
         top: int = Query(10, ge=1, le=50),
         start_date: str | None = None,
@@ -193,7 +194,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dimension: str,
         sort_by: str = Query("calls"),
         order: str = Query("desc", pattern="^(asc|desc)$"),
-        bucket: str = Query("day", pattern="^(day|week|month)$"),
+        bucket: str = Query("day", pattern=BUCKET_PATTERN),
         limit: int = Query(0, ge=0, le=1000),
         offset: int = Query(0, ge=0),
         start_date: str | None = None,

@@ -15,6 +15,10 @@ from .db import CATEGORIES
 from .parser import tool_category
 
 WEEK_FMT = "%Y-W%V"
+HOUR_FMT = "%Y-%m-%d %H"
+# A dense hourly axis over a whole year is ~9k labels per metric, so past this
+# window the axis only carries the hours that actually hold events.
+MAX_HOUR_BUCKETS = 24 * 60
 
 
 @dataclass(slots=True)
@@ -186,18 +190,28 @@ GROUPS: dict[str, tuple[str, str]] = {
 }
 
 BUCKET_FORMATS = {
+    "hour": HOUR_FMT,
     "day": "%Y-%m-%d",
     "week": WEEK_FMT,
     "month": "%Y-%m",
 }
 
+# the API validates `bucket` against the same registry the queries use
+BUCKET_PATTERN = "^(%s)$" % "|".join(BUCKET_FORMATS)
+
 
 def bucketize(mode: str) -> str:
-    """SQL expression turning `date_bucket` into a day/week/month label."""
+    """SQL expression turning an event's time into an hour/day/week/month label."""
     if mode == "month":
         return "substr(e.date_bucket, 1, 7)"
     if mode == "week":
         return f"strftime('{WEEK_FMT}', e.date_bucket)"
+    if mode == "hour":
+        # `date_bucket` carries no time of day, so hours read the raw timestamp
+        # (SQLite normalises its UTC offset exactly like `date_bucket` does);
+        # a row whose timestamp did not parse keeps midnight of its own day.
+        return (f"COALESCE(strftime('{HOUR_FMT}', NULLIF(e.timestamp, '')),"
+                f" e.date_bucket || ' 00')")
     return "e.date_bucket"
 
 
@@ -234,6 +248,16 @@ def _axis(mode: str, span: tuple[date, date] | None, present: list[str]) -> list
                 seen.add(label)
                 labels.append(label)
             cur += timedelta(days=1)
+        return labels
+    if mode == "hour":
+        hours = ((end - start).days + 1) * 24
+        if hours > MAX_HOUR_BUCKETS:
+            return sorted(set(present))
+        cur = datetime(start.year, start.month, start.day)
+        stop = datetime(end.year, end.month, end.day, 23)
+        while cur <= stop:
+            labels.append(cur.strftime(HOUR_FMT))
+            cur += timedelta(hours=1)
         return labels
     while cur <= end:
         labels.append(cur.strftime("%Y-%m-%d"))

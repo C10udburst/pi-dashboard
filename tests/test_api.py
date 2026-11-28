@@ -75,6 +75,34 @@ def test_timeseries_supports_grouping_and_dense_axis(client):
     assert keys == {"bash", "read"}
 
 
+def test_hourly_grain_splits_the_day_and_keeps_a_dense_axis(client):
+    body = get_json(client, "/api/stats/timeseries", {
+        "metrics": "tool_calls", "bucket": "hour",
+        "start_date": "2026-01-05", "end_date": "2026-01-06",
+    })
+    assert body["bucket"] == "hour"
+    assert len(body["buckets"]) == 48
+    assert body["buckets"][0] == "2026-01-05 00"
+    # every fixture event falls in the 10:00 hour
+    assert body["metrics"]["tool_calls"]["series"][0]["data"][10] == 2
+
+    spark = get_json(client, "/api/tables/tools", {"bucket": "hour",
+                                                   "start_date": "2026-01-05",
+                                                   "end_date": "2026-01-05"})
+    assert spark["buckets"][0] == "2026-01-05 00"
+    assert sum(v for row in spark["rows"] for v in row["sparkline"]["values"]) == 2
+    assert all(sum(row["sparkline"]["values"]) == 1 for row in spark["rows"])
+
+
+def test_hourly_axis_stops_being_dense_when_the_window_is_too_wide(client):
+    """Hours over a year would be ~9k labels per card: keep the hours that exist."""
+    body = get_json(client, "/api/stats/timeseries", {
+        "metrics": "tool_calls", "bucket": "hour",
+        "start_date": "2025-01-01", "end_date": "2026-06-01",
+    })
+    assert body["buckets"] == ["2026-01-05 10"]
+
+
 def test_agents_are_keyed_by_root_and_agent_name(client):
     rows = get_json(client, "/api/tables/agents")["rows"]
     assert [r["key"] for r in rows] == ["pi/agent"]
@@ -220,6 +248,12 @@ def test_sync_endpoint_returns_stats(client):
     assert r.status_code == 200
     body = r.json()
     assert body["scanned"] == 1 and body["skipped"] == 1
+
+
+def test_sync_endpoint_force_rereads_untouched_files(client):
+    """The footer button: re-parse everything, mtime and size be damned."""
+    body = client.post("/api/sync", params={"force": True}).json()
+    assert body["scanned"] == 1 and body["ingested"] == 1 and body["skipped"] == 0
 
 
 def test_pricing_reports_catalog_state_shape(client):

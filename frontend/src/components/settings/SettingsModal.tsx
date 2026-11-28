@@ -94,24 +94,13 @@ export function SettingsModal(props: { open: boolean; onClose: () => void }) {
           </Section>
 
           <Section title="Charts">
-            <Row label="Default chart" hint="starting view for each metric card">
-              <Segmented
-                options={[
-                  { value: 'heatmap', label: 'heat', title: 'calendar heatmap' },
-                  { value: 'line', label: 'line', title: 'line over the range' },
-                  { value: 'bar', label: 'bar', title: 'bars over the range' },
-                ]}
-                value={prefs.chartKind}
-                onChange={(value) => set({ chartKind: value })}
-                ariaLabel="default chart kind"
-              />
-            </Row>
             <Row label="Time grain" hint="bucket size for trend charts and sparklines">
               <Segmented
                 options={[
-                  { value: 'day', label: 'day' },
-                  { value: 'week', label: 'week' },
-                  { value: 'month', label: 'month' },
+                  { value: 'hour', label: 'hour', title: 'one bucket per hour (UTC)' },
+                  { value: 'day', label: 'day', title: 'one bucket per day' },
+                  { value: 'week', label: 'week', title: 'ISO week buckets' },
+                  { value: 'month', label: 'month', title: 'monthly rollup' },
                 ]}
                 value={prefs.grain}
                 onChange={(value) => set({ grain: value })}

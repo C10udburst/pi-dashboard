@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { useFilters } from '../../hooks';
+import { useFilters, usePainted } from '../../hooks';
 import { useFacets } from '../../hooks/facets';
-import { getFilters, PRESET_LIST, setFilters, type Preset } from '../../lib/filters';
+import { getFilters, PRESET_LIST, setFilters } from '../../lib/filters';
 import { truncate } from '../../lib/format';
-import { Pill } from '../ui';
+import { Pill, Segmented } from '../ui';
 
 const KIND_LABEL: Record<FacetKind, string> = {
   agents: 'Agent',
@@ -46,6 +46,8 @@ export function MultiSelect(props: { kind: FacetKind }) {
       )
     : items;
   const chosen = new Set(selected);
+  // the badge count is filter state the server cannot see; paint it live
+  const painted = usePainted();
 
   const toggle = (value: string) => {
     const next = new Set(chosen);
@@ -66,7 +68,7 @@ export function MultiSelect(props: { kind: FacetKind }) {
       <button
         type="button"
         class="ms-toggle"
-        data-count={selected.length}
+        data-count={painted ? selected.length : undefined}
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
@@ -117,32 +119,22 @@ export function MultiSelect(props: { kind: FacetKind }) {
   );
 }
 
-const PRESET_LABEL: Record<Preset, string> = {
-  '7d': '7d',
-  '30d': '30d',
-  '90d': '90d',
-  ytd: 'ytd',
-  all: 'all',
-  custom: 'custom',
-};
+const PRESET_OPTIONS = PRESET_LIST.map((preset) => ({
+  value: preset,
+  label: preset,
+  title: preset === 'custom' ? 'pick exact dates' : `${preset} ending at the newest session`,
+}));
 
 export function RangePicker() {
   const filters = useFilters();
   return (
     <>
-      <span class="seg" role="group" aria-label="date range">
-        {PRESET_LIST.map((preset) => (
-          <button
-            key={preset}
-            type="button"
-            aria-pressed={filters.preset === preset}
-            title={preset === 'custom' ? 'pick exact dates' : `${preset} ending at the newest session`}
-            onClick={() => setFilters({ preset })}
-          >
-            {PRESET_LABEL[preset]}
-          </button>
-        ))}
-      </span>
+      <Segmented
+        options={PRESET_OPTIONS}
+        value={filters.preset}
+        onChange={(preset) => setFilters({ preset })}
+        ariaLabel="date range"
+      />
       {filters.preset === 'custom' && (
         <span class="field">
           <input

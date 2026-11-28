@@ -1,4 +1,5 @@
 import type { ComponentChildren } from 'preact';
+import { usePainted } from '../../hooks';
 
 /** Small presentation primitives shared by every page. */
 
@@ -57,13 +58,16 @@ export function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
   ariaLabel?: string;
 }) {
+  // `value` often comes from localStorage or the URL, which the server never
+  // saw: highlight it once the page is live, or the markup keeps its default.
+  const painted = usePainted();
   return (
     <span class="seg" role="group" aria-label={props.ariaLabel}>
       {props.options.map((option) => (
         <button
           type="button"
           title={option.title}
-          aria-pressed={props.value === option.value}
+          aria-pressed={painted && props.value === option.value}
           onClick={() => props.onChange(option.value)}
         >
           {option.label}

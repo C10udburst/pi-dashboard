@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api, type HealthPayload } from '../../lib/api';
 import { subscribeFacets } from '../../lib/facets';
-import { fmtInt } from '../../lib/format';
-import { usePrefs, useSynced } from '../../hooks';
+import { fmtInt, truncate } from '../../lib/format';
+import { refreshFacetsAfterSync, SYNCED_EVENT, usePrefs, useSynced } from '../../hooks';
 import { Pill } from '../ui';
+import { IconSync } from '../ui/icons';
 
 /** Footer island: a live read of /api/health plus what the last ingest did. */
 export function StatusStrip() {
@@ -56,12 +57,67 @@ export function StatusStrip() {
           {last.errors ? ` · ${last.errors} errors` : ''}
         </span>
       )}
+      <ForceIngest />
       <span class="spacer" />
       <span class="micro">v{health?.version ?? '—'}</span>
       <span class="micro" title={health?.static_dir ?? ''}>
         {health?.static_dir ? 'ui: bundle' : 'ui: none'}
       </span>
     </div>
+  );
+}
+
+/**
+ * Pull the session logs again right now, ignoring the mtime+size shortcut the
+ * background scan uses — the answer to "the file changed and nothing moved".
+ */
+function ForceIngest() {
+  const [running, setRunning] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  const run = async () => {
+    if (running) return;
+    setRunning(true);
+    setNote(null);
+    try {
+      const result = await api.sync(true);
+      refreshFacetsAfterSync();
+      document.dispatchEvent(new CustomEvent(SYNCED_EVENT, { detail: result }));
+      const parsed = Number(result.ingested ?? 0);
+      const errors = Number(result.errors ?? 0);
+      setNote(
+        errors > 0
+          ? `re-read with ${errors} file error${errors === 1 ? '' : 's'}`
+          : `re-read ${result.scanned ?? 0} file${Number(result.scanned) === 1 ? '' : 's'},`
+            + ` ${parsed} parsed · ${Math.round(Number(result.duration_ms ?? 0))}ms`,
+      );
+    } catch (cause) {
+      setNote(cause instanceof Error ? cause.message : 'force re-read failed');
+    } finally {
+      setRunning(false);
+      window.setTimeout(() => setNote(null), 12_000);
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        class="btn"
+        disabled={running}
+        aria-busy={running}
+        title="re-parse every session file now, even the ones that look unchanged"
+        onClick={run}
+      >
+        <IconSync class={running ? 'spin' : undefined} />
+        {running ? 'reading…' : 'force re-read'}
+      </button>
+      {note && (
+        <span class="micro" title={note}>
+          {truncate(note, 52)}
+        </span>
+      )}
+    </>
   );
 }
 

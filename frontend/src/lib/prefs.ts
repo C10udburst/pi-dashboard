@@ -9,14 +9,12 @@ import { DEFAULT_THEME, THEMES, applyTheme, isDark } from './theme';
 
 const STORAGE_KEY = 'pi-stats:prefs';
 
-export type Grain = 'day' | 'week' | 'month';
-export type ChartKindPref = 'heatmap' | 'line' | 'bar';
+export type Grain = 'hour' | 'day' | 'week' | 'month';
 export type DateDisplay = 'local' | 'utc';
 
 export interface Prefs {
   theme: string;
   grain: Grain;
-  chartKind: ChartKindPref;
   sessionsPerPage: number;
   tableLimit: number;
   shareBars: boolean;
@@ -31,7 +29,6 @@ export interface Prefs {
 export const DEFAULT_PREFS: Prefs = {
   theme: DEFAULT_THEME,
   grain: 'day',
-  chartKind: 'heatmap',
   sessionsPerPage: 50,
   tableLimit: 100,
   shareBars: true,
@@ -43,8 +40,7 @@ export const DEFAULT_PREFS: Prefs = {
   refreshAfterSync: true,
 };
 
-const GRAINS: readonly string[] = ['day', 'week', 'month'];
-const KINDS: readonly string[] = ['heatmap', 'line', 'bar'];
+const GRAINS: readonly string[] = ['hour', 'day', 'week', 'month'];
 const PAGE_SIZES: readonly number[] = [25, 50, 200];
 const TABLE_LIMITS: readonly number[] = [25, 100, 0];
 const BOOLEANS = ['shareBars', 'sparklines', 'notes', 'contextHeadroom', 'refreshAfterSync'] as const;
@@ -78,9 +74,6 @@ function coerce(input: Prefs): Prefs {
   const themeIds = new Set(THEMES.map((theme) => theme.id));
   out.theme = themeIds.has(input.theme) ? input.theme : DEFAULT_PREFS.theme;
   out.grain = (GRAINS as readonly Prefs['grain'][]).includes(input.grain) ? input.grain : DEFAULT_PREFS.grain;
-  out.chartKind = (KINDS as readonly Prefs['chartKind'][]).includes(input.chartKind)
-    ? input.chartKind
-    : DEFAULT_PREFS.chartKind;
   out.sessionsPerPage = PAGE_SIZES.includes(input.sessionsPerPage)
     ? input.sessionsPerPage
     : DEFAULT_PREFS.sessionsPerPage;

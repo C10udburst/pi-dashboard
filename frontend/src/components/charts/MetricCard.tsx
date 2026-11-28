@@ -3,13 +3,13 @@ import { api, type MetricBlock } from '../../lib/api';
 import { metricOption, type ChartKind } from '../../lib/charts';
 import { formatValue } from '../../lib/format';
 import { toApiFilters } from '../../lib/filters';
-import { useApi, useFilters, usePrefs, useTheme } from '../../hooks';
+import { useApi, useFilters, useTheme } from '../../hooks';
 import { metricMeta } from '../../lib/facets';
 import { useQueryKey } from '../../hooks/facets';
 import { Card, Empty, Segmented } from '../ui';
 import { EChart } from './EChart';
 
-export type Bucket = 'day' | 'week' | 'month';
+export type Bucket = 'hour' | 'day' | 'week' | 'month';
 
 const KINDS: { value: ChartKind; label: string; title: string }[] = [
   { value: 'heatmap', label: 'heat', title: 'calendar heatmap over the selected range' },
@@ -38,11 +38,12 @@ export function MetricCard(props: {
   bucket: Bucket;
   groupable?: boolean;
   height?: number;
+  /** the view this metric reads best in, decided by the page's card spec */
   initialKind?: ChartKind;
+  initialGroup?: string;
 }) {
-  const { prefs } = usePrefs();
-  const [kind, setKind] = useState<ChartKind>(props.initialKind ?? prefs.chartKind);
-  const [group, setGroup] = useState('none');
+  const [kind, setKind] = useState<ChartKind>(props.initialKind ?? 'line');
+  const [group, setGroup] = useState(props.initialGroup ?? 'none');
   // A calendar cell holds one summed value per day, so heat has nothing to split.
   const onKind = (next: ChartKind) => {
     setKind(next);

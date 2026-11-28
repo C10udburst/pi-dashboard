@@ -128,16 +128,22 @@ the above and are editable from the Pricing page.
 | `GET /api/health` | counts, roots, scheduler backend, last ingest |
 | `GET /api/filters` | facet catalogue (agents, gateways, models, projects), date bounds, metric list |
 | `GET /api/stats/summary` | KPI values with previous-window deltas, plus priced-token coverage |
-| `GET /api/stats/timeseries` | per-bucket series, optional split by `model/gateway/tool/role/agent/path` |
+| `GET /api/stats/timeseries` | per-bucket series (`bucket=hour\|day\|week\|month`), optional split by `model/gateway/tool/role/agent/path` |
 | `GET /api/stats/context-composition` | avg-turn or peak context footprint by category |
 | `GET /api/tables/{tools,models,gateways,projects,agents}` | sortable, offset-paged rows with sparklines and duration percentiles; `total_rows` counts the whole result, `limit=0` returns it in one page |
 | `GET /api/sessions` | newest sessions matching the filters |
 | `GET/PUT/DELETE /api/pricing[/{pattern}]` | price table, sources, manual overrides |
 | `GET /api/pricing/resolved/{model}` | how a model id resolves today |
-| `POST /api/sync` | rescan and ingest now |
+| `POST /api/sync` | rescan and ingest now; `?force=true` re-parses every file, ignoring the mtime+size shortcut (the footer's **force re-read** button) |
 
 All read endpoints accept `start_date`, `end_date`, `agent`, `gateway`, `model`,
-`path`. `/api/filters` also lists each metric's capabilities so the UI never
+`path` — the scope is always whole days (`events.date_bucket`), whatever grain the
+series is cut into. `bucket=hour` labels are `YYYY-MM-DD HH` in UTC and fold a
+timestamp's own offset into it; a window wider than 60 days lists only the hours
+that hold events, because a dense axis over months would be ~9k empty labels per
+card.
+
+`/api/filters` also lists each metric's capabilities so the UI never
 offers a split that would come back empty:
 
 * `tool_groupable` — true for metrics whose rows are tool rows (calls, errors,
@@ -173,8 +179,10 @@ label in every table. `--no-default-agents` scans only what you pass in.
 pi-stats --extra-agent ~/work/.pi --extra-agent /srv/logs/team-agent --no-default-agents
 ```
 
-Browser-side defaults (palette, chart kind, grain, table sizes, notes, timestamp
-zone) live in the settings modal and persist in `localStorage` only.
+Browser-side defaults (palette, grain, table sizes, notes, timestamp zone) live in
+the settings modal and persist in `localStorage` only; each metric card's starting
+chart type comes from the card spec instead — a calendar for volume, a split by
+whoever produced the number for cost, tools and turns.
 
 ## Nix outputs
 
@@ -227,6 +235,11 @@ The dashboard is a set of Preact islands over a server-rendered shell: the
 filter bar, KPI strip, each chart card and each table fetch independently, and
 every request is keyed on the current filters plus the sync revision, so an
 ingest refreshes the page without a reload.
+
+Preact does not diff props while hydrating, so an attribute the server could not
+know — the stored date range, the grain, a facet badge — would keep its
+server-rendered value for good. `usePainted` defers exactly those attributes to
+the pass after mount, which is what lets a range saved as `90d` light up `90d`.
 
 ## Licences
 

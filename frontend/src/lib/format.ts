@@ -61,6 +61,18 @@ export function fmtDate(bucket: string | null | undefined): string {
   return bucket;
 }
 
+/**
+ * Label for a bucket as the API spells it: `YYYY-MM-DD`, `YYYY-MM`, `YYYY-Www`
+ * or, at the hourly grain, `YYYY-MM-DD HH` (UTC, the grain SQLite buckets in).
+ */
+export function fmtBucket(bucket: string | null | undefined): string {
+  if (!bucket) return '—';
+  const hour = /^(\d{4})-(\d{2})-(\d{2}) (\d{2})$/.exec(bucket);
+  if (hour) return `${MONTHS[Number(hour[2]) - 1]} ${Number(hour[3])} ${hour[4]}h`;
+  if (bucket.includes('-W')) return bucket;
+  return fmtDate(bucket);
+}
+
 /** Set from preferences: render timestamps in UTC instead of the browser zone. */
 let utcDates = false;
 

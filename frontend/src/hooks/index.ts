@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../lib/api';
+import { initClient } from '../lib/client';
 import {
   getFilters,
   onChange,
@@ -14,6 +15,24 @@ import { currentTheme, isDark, onThemeChange } from '../lib/theme';
 import { getPrefs, resetPrefs, setPrefs, subscribePrefs, type Prefs } from '../lib/prefs';
 
 export const SYNCED_EVENT = 'pi-stats:synced';
+
+// Astro hydrates an island as soon as its chunk arrives, which can beat the
+// page's bootstrap script: read the URL and localStorage before rendering.
+initClient();
+
+/**
+ * False for the server render and the hydration pass, true from the next one on.
+ *
+ * Preact never diffs props while hydrating, so an attribute the server could not
+ * know (it has neither the URL nor localStorage) would keep its server-rendered
+ * value for good — which is how a picker saved as `90d` kept showing `30d`, and
+ * then refused to repaint. Such attributes are painted on the second pass.
+ */
+export function usePainted(): boolean {
+  const [painted, setPainted] = useState(false);
+  useEffect(() => setPainted(true), []);
+  return painted;
+}
 
 /** Live view of the persisted presentation preferences. */
 export function usePrefs(): {
@@ -33,8 +52,8 @@ export function setFilters(patch: Partial<FilterState>): void {
 export function useFilters(): FilterState {
   const [state, setState] = useState<FilterState>(getFilters);
   useEffect(() => {
-    // The server-rendered markup cannot know about the URL or localStorage, so it
-    // shows the default window; push the real state once before subscribing.
+    // The server-rendered markup can only show the default window; publish the
+    // stored one before subscribing (attributes need `usePainted`, though).
     setState(getFilters());
     return onChange(setState);
   }, []);

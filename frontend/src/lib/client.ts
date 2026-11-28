@@ -14,7 +14,8 @@ import { setDisplayUtc } from './format';
 let started = false;
 
 export function initClient(): void {
-  if (started) return;
+  // the islands are also server-rendered at build time, where there is no URL
+  if (started || typeof window === 'undefined') return;
   started = true;
   const prefs = initPrefs();
   setDisplayUtc(prefs.dateDisplay === 'utc');
