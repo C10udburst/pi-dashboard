@@ -103,6 +103,30 @@ argument size — the only attribution the logs support — and are shown in a
 separate "attributed" column so they are never confused with the model's own
 usage.
 
+### Reading a log that is still growing
+
+A session file only ever gains lines at the end, so re-reading all 65 MB of a
+long session to ingest the two lines written since the last poll is waste. The
+checkpoint in `parsed_files` says where the last read stopped, and a resumed read
+continues there:
+
+- the parser's whole state — context bag, running totals, price samples, tool
+  calls still waiting for a result — is folded into `parse_state`, and totals
+  accumulate instead of being recomputed;
+- `parse_tail_hash` digests the bytes just below the stored offset, so a rewritten
+  or truncated tail re-reads the file;
+- `parse_deep_hash` digests the file up to the last verified point and is rechecked
+  once an hour of activity: the tail window alone cannot see an edit further up,
+  this can, at the cost of one full read per file per interval;
+- `parse_pricing` records the price table the rows were costed with, so a new
+  price re-reads the file rather than mixing rates;
+- a result logged after the pass that stored its call updates that row (matched
+  by `events.tool_call_id`) instead of counting the call twice.
+
+A resumed ingest lands exactly where a full re-parse lands — verified over a
+46k-event corpus. When any check doubts the checkpoint, the file is read whole,
+which is always correct; `--reparse` does so unconditionally.
+
 ## Where prices come from
 
 1. **the gateway's own report** — `usage.cost.total`, used verbatim (`source=provider`);
@@ -134,7 +158,7 @@ the above and are editable from the Pricing page.
 | `GET /api/sessions` | newest sessions matching the filters |
 | `GET/PUT/DELETE /api/pricing[/{pattern}]` | price table, sources, manual overrides |
 | `GET /api/pricing/resolved/{model}` | how a model id resolves today |
-| `POST /api/sync` | rescan and ingest now; `?force=true` re-parses every file, ignoring the mtime+size shortcut (the footer's **force re-read** button) |
+| `POST /api/sync` | rescan and ingest now; `?force=true` re-parses every file, ignoring the mtime+size shortcut and the stored read positions (the footer's **force re-read** button) |
 
 All read endpoints accept `start_date`, `end_date`, `agent`, `gateway`, `model`,
 `path` — the scope is always whole days (`events.date_bucket`), whatever grain the
@@ -215,11 +239,12 @@ services.pi-stats = {
 gui.py             quick launcher: build, serve, print the URL, open an app window
 backend/pi_stats/
   discovery.py   find {root}/{agent}/sessions/{encoded-path}/*.jsonl, decode the path
-  parser.py      one file → session, events, context replay, price samples
+  parser.py      one file → session, events, context replay, price samples (resumable fold)
   pricing.py     price/metadata lookup: exact id > longest glob > variants
   price_sources.py  LiteLLM + OpenRouter fetch and parse (per-token → per-Mtok)
   model_registry.py  models.json → context windows, gateway labels, declared costs
-  sync.py        incremental ingest (mtime+size), price learning, one re-parse pass
+  sync.py        incremental ingest (mtime+size, resumed from a checkpoint),
+                 price learning, one re-parse pass
   query.py       metric registry, timeseries, dimension tables, composition, filters
   server.py      FastAPI app: /api/* and the static bundle on the same origin
   scheduler.py   APScheduler when present, a plain thread otherwise

@@ -20,6 +20,7 @@ Context window limits come from `model_info`, learned from the same catalogues.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -143,6 +144,23 @@ def upsert_all(conn: sqlite3.Connection, records: list[PricingRecord],
         conn.execute(sql, params)
     conn.commit()
     return len(records), len(infos or [])
+
+
+def pricing_fingerprint(conn: sqlite3.Connection) -> str:
+    """Identity of the live price table, to invalidate checkpoints on a price change.
+
+    Rows already in `events` were costed with the table of their own run, so a
+    resumed read is only comparable while that table still says the same thing.
+    """
+    digest = hashlib.sha1()
+    for row in conn.execute(
+        "SELECT model_pattern, input_cost_per_mtok, output_cost_per_mtok,"
+        " cache_read_cost_per_mtok, cache_write_cost_per_mtok, priority"
+        " FROM model_pricing ORDER BY model_pattern"
+    ):
+        digest.update(repr(tuple(row)).encode())
+        digest.update(b"\x00")
+    return digest.hexdigest()[:16]
 
 
 def name_variants(key: str) -> list[str]:

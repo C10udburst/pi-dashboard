@@ -52,8 +52,9 @@ export function StatusStrip() {
       </span>
       <span class="micro">poll {health ? `${health.poll_interval}s` : '—'}</span>
       {last.scanned !== undefined && (
-        <span class="micro" title="previous ingest">
+        <span class="micro" title="previous ingest; continued files were read from where the last one stopped">
           last sync {last.scanned} scanned{last.ingested ? ` · ${last.ingested} parsed` : ''}
+          {last.resumed ? ` · ${last.resumed} continued` : ''}
           {last.errors ? ` · ${last.errors} errors` : ''}
         </span>
       )}
@@ -68,8 +69,9 @@ export function StatusStrip() {
 }
 
 /**
- * Pull the session logs again right now, ignoring the mtime+size shortcut the
- * background scan uses — the answer to "the file changed and nothing moved".
+ * Pull the session logs again right now, ignoring the mtime+size shortcut and
+ * the stored read positions the background scan uses — the answer to "the file
+ * changed and nothing moved", and the fix for a hand-edited log.
  */
 function ForceIngest() {
   const [running, setRunning] = useState(false);

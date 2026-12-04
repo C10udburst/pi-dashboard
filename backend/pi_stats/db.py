@@ -8,9 +8,14 @@ import threading
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
+-- A resumed read restarts at `parse_offset`; `parse_tail_hash` proves the bytes
+-- below it are the ones that were parsed, `parse_pricing` the price table they
+-- were priced with, and `parse_state` the fold to continue from.  The tail hash
+-- only sees a window, so `parse_deep_hash` digests the first `parse_deep_span`
+-- bytes and is rechecked at most once per verification interval.
 CREATE TABLE IF NOT EXISTS parsed_files (
     file_path          TEXT PRIMARY KEY,
     source_root        TEXT NOT NULL,
@@ -21,7 +26,16 @@ CREATE TABLE IF NOT EXISTS parsed_files (
     session_date       TEXT NOT NULL,
     file_size          INTEGER NOT NULL DEFAULT 0,
     file_mtime         REAL NOT NULL,
-    parsed_at          REAL NOT NULL
+    parsed_at          REAL NOT NULL,
+    parse_offset       INTEGER NOT NULL DEFAULT 0,
+    parse_last_id      TEXT NOT NULL DEFAULT '',
+    parse_tail_hash    TEXT NOT NULL DEFAULT '',
+    parse_pricing      TEXT NOT NULL DEFAULT '',
+    parse_terminated   INTEGER NOT NULL DEFAULT 0,
+    parse_state        TEXT,
+    parse_deep_span    INTEGER NOT NULL DEFAULT 0,
+    parse_deep_hash    TEXT NOT NULL DEFAULT '',
+    parse_deep_at      REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_parsed_files_session ON parsed_files (session_uuid);
 CREATE INDEX IF NOT EXISTS idx_parsed_files_agent ON parsed_files (agent_name);
@@ -82,7 +96,10 @@ CREATE TABLE IF NOT EXISTS events (
     duration_ms        INTEGER NOT NULL DEFAULT 0,
     attributed_tokens  INTEGER NOT NULL DEFAULT 0,
     attributed_cost_usd REAL NOT NULL DEFAULT 0,
-    cost_source        TEXT NOT NULL DEFAULT 'unknown'
+    cost_source        TEXT NOT NULL DEFAULT 'unknown',
+    -- toolCallId of a tool_call row: a result logged after a resume updates the
+    -- stored row instead of adding a second one for the same invocation
+    tool_call_id       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_events_date ON events (date_bucket);
 CREATE INDEX IF NOT EXISTS idx_events_type_date ON events (event_type, date_bucket);
@@ -92,6 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_events_gateway ON events (llm_gateway, date_bucke
 CREATE INDEX IF NOT EXISTS idx_events_agent ON events (agent_name, date_bucket);
 CREATE INDEX IF NOT EXISTS idx_events_path ON events (resolved_disk_path, date_bucket);
 CREATE INDEX IF NOT EXISTS idx_events_session ON events (session_uuid);
+CREATE INDEX IF NOT EXISTS idx_events_tool_call_id ON events (session_uuid, tool_call_id);
 
 CREATE TABLE IF NOT EXISTS session_context_composition (
     session_uuid        TEXT PRIMARY KEY REFERENCES sessions (session_uuid) ON DELETE CASCADE,
@@ -188,7 +206,45 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
     return conn
 
 
+# `CREATE TABLE IF NOT EXISTS` never touches a table that already exists, so a
+# database from an earlier release is patched column by column here.
+ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "parsed_files": (
+        ("parse_offset", "INTEGER NOT NULL DEFAULT 0"),
+        ("parse_last_id", "TEXT NOT NULL DEFAULT ''"),
+        ("parse_tail_hash", "TEXT NOT NULL DEFAULT ''"),
+        ("parse_pricing", "TEXT NOT NULL DEFAULT ''"),
+        ("parse_terminated", "INTEGER NOT NULL DEFAULT 0"),
+        ("parse_state", "TEXT"),
+        ("parse_deep_span", "INTEGER NOT NULL DEFAULT 0"),
+        ("parse_deep_hash", "TEXT NOT NULL DEFAULT ''"),
+        ("parse_deep_at", "REAL NOT NULL DEFAULT 0"),
+    ),
+    "events": (("tool_call_id", "TEXT NOT NULL DEFAULT ''"),),
+}
+ADDED_INDEXES: dict[str, tuple[str, ...]] = {
+    "events": ("CREATE INDEX IF NOT EXISTS idx_events_tool_call_id"
+               " ON events (session_uuid, tool_call_id)",),
+}
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Patch a pre-existing database; runs before SCHEMA, which is all no-ops then."""
+    existing = {r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    for table, columns in ADDED_COLUMNS.items():
+        if table not in existing:
+            continue
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, declaration in columns:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+        for statement in ADDED_INDEXES.get(table, ()):
+            conn.execute(statement)
+
+
 def init_db(conn: sqlite3.Connection) -> None:
+    migrate(conn)          # old tables first: SCHEMA cannot add a column to one
     conn.executescript(SCHEMA)
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",

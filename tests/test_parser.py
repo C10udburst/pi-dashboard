@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
-from pi_stats.parser import parse_session_file
+import pytest
+
+from pi_stats.parser import dump_state, load_state, parse_session_file
 
 
 def test_session_header_and_counters(session_dir, pricing):
@@ -187,3 +189,48 @@ def test_mcp_calls_nest_under_their_server(tmp_path, pricing):
     assert set(parsed.composition.avg_tool_outputs) == {
         "mcp__organizeer__list_tasks", "mcp__context7__resolve-library-id", "bash",
     }
+
+
+def test_state_round_trips_to_the_byte_it_stopped_at(session_dir, pricing):
+    """Continuing at the end of a log must add nothing."""
+    path = next(session_dir.glob("*/sessions/*/*.jsonl"))
+    parsed = parse_session_file(path, pricing)
+    assert parsed.state.offset == path.stat().st_size
+
+    again = parse_session_file(path, pricing, resume=load_state(dump_state(parsed.state)))
+
+    assert again.appended is True
+    assert again.events == []
+    assert again.turn_count == parsed.turn_count
+    assert again.total_tokens == parsed.total_tokens
+    assert again.cost_usd == parsed.cost_usd
+    assert again.composition.peak == parsed.composition.peak
+    assert again.composition.avg == parsed.composition.avg
+
+
+def test_continuing_a_partial_log_equals_one_pass(tmp_path, pricing):
+    """A fold resumed after the first five lines matches a single pass over all eleven."""
+    from conftest import build_session
+
+    root = tmp_path / ".pi" / "agent" / "sessions" / "--home-dev-project--"
+    root.mkdir(parents=True)
+    lines = build_session()
+    head = root / "2026-01-05T10-00-00-000Z_sess-1.jsonl"
+    head.write_text("\n".join(lines[:5]) + "\n", encoding="utf-8")
+    whole = root / "2026-01-05T10-00-00-000Z_sess-2.jsonl"
+    whole.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    first = parse_session_file(head, pricing)
+    tail = parse_session_file(whole, pricing, resume=load_state(dump_state(first.state)))
+    single = parse_session_file(whole, pricing)
+
+    assert tail.turn_count == single.turn_count == 3
+    assert tail.total_tokens == single.total_tokens
+    assert tail.cost_usd == pytest.approx(single.cost_usd)
+    assert tail.composition.peak == pytest.approx(single.composition.peak)
+    assert tail.composition.avg == pytest.approx(single.composition.avg)
+    assert tail.composition.peak_tool_outputs == single.composition.peak_tool_outputs
+    # the calls opened before the cut ride along in the state and are merged
+    # from there, so they never come back as extra events
+    assert sorted(c.tool_call_id for c in tail.merged_calls) == ["c1", "c2"]
+    assert len(single.events) - len(first.events) == len(tail.events)

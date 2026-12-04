@@ -176,6 +176,7 @@ export interface HealthPayload {
   last_sync: Record<string, unknown> & {
     scanned?: number;
     ingested?: number;
+    resumed?: number;
     skipped?: number;
     removed?: number;
     errors?: number;
