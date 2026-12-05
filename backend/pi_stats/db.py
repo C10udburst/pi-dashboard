@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+import weakref
 from pathlib import Path
 
 SCHEMA_VERSION = 2
@@ -281,14 +282,29 @@ class Database:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path).expanduser()
         self._local = threading.local()
-        self._open: list[sqlite3.Connection] = []
+        # thread ident -> (weakref to thread, connection).  The weakrefs let us
+        # reap connections of dead threads: anyio retires idle worker threads
+        # after 10s, and a strong ref alone would leak an fd per recycled
+        # thread until the process hits its open-files limit.
+        self._open: dict[int, tuple[weakref.ref, sqlite3.Connection]] = {}
         self._guard = threading.Lock()
         # schema creation happens once per process, not once per thread
         self._booted = threading.Event()
 
+    def _reap_dead(self) -> None:
+        with self._guard:
+            dead = [ident for ident, (ref, _) in self._open.items() if ref() is None]
+            for ident in dead:
+                _, conn = self._open.pop(ident)
+                try:
+                    conn.close()
+                except sqlite3.Error:  # already gone: nothing to clean up
+                    pass
+
     def connection(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
         if conn is None:
+            self._reap_dead()
             if self._booted.is_set():
                 conn = connect(self.db_path)
             else:
@@ -296,7 +312,8 @@ class Database:
                 self._booted.set()
             self._local.conn = conn
             with self._guard:
-                self._open.append(conn)
+                self._open[threading.get_ident()] = (
+                    weakref.ref(threading.current_thread()), conn)
         return conn
 
     def __getattr__(self, name: str):
@@ -312,7 +329,7 @@ class Database:
 
     def close(self) -> None:
         with self._guard:
-            for conn in self._open:
+            for _, conn in self._open.values():
                 try:
                     conn.close()
                 except sqlite3.Error:  # already gone: nothing to clean up

@@ -1,8 +1,10 @@
-"""Schema bootstrap: an existing database is patched, never dropped."""
+"""Schema bootstrap and connection lifecycle: patched, never dropped, never leaked."""
 
 from __future__ import annotations
 
+import gc
 import sqlite3
+import threading
 
 from pi_stats import db as dbmod
 
@@ -75,6 +77,27 @@ def test_bootstrap_patches_an_older_database(tmp_path):
         str(dbmod.SCHEMA_VERSION)
     assert "idx_events_tool_call_id" in {r["name"] for r in conn.execute("PRAGMA index_list(events)")}
     conn.close()
+
+
+def test_connections_of_dead_threads_are_reaped(tmp_path):
+    """Anyio retires idle worker threads; their connections must not pile up as
+    open file descriptors (this once exhausted the process fd limit)."""
+    database = dbmod.Database(tmp_path / "leak.db")
+    try:
+        for _ in range(25):
+            thread = threading.Thread(target=database.connection)
+            thread.start()
+            thread.join()
+            del thread
+        gc.collect()
+        # a recycled anyio worker has no thread-local connection, so creating
+        # one is what triggers the reap of the previous occupant's handle
+        database._reap_dead()
+        assert len(database._open) == 0  # every dead thread's connection is gone
+        database.connection()  # fresh thread-local, still works
+        assert len(database._open) == 1
+    finally:
+        database.close()
 
 
 def test_migrate_is_a_no_op_on_a_current_database(tmp_path):
