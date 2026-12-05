@@ -60,6 +60,27 @@ def test_provider_prefix_and_tag_are_stripped_for_lookup(conn):
     assert table.price_for("gpt-4o:2024-11").known is True
 
 
+def test_bare_id_falls_back_to_namespaced_catalog_row(conn):
+    # A local gateway serves the bare id; catalogues key it provider/model.
+    upsert_all(conn, [
+        PricingRecord("openrouter/qwen/qwen4-35b-a3b", 0.06, 0.36, 0.003, 0.0),
+        PricingRecord("qwen/qwen4-35b-a3b", 0.06, 0.36, 0.003, 0.0),
+    ])
+    table = PricingTable.load(conn)
+    price = table.price_for("qwen4-35b-a3b")
+    assert price.known is True
+    assert price.pattern == "qwen/qwen4-35b-a3b"  # fewest path segments win
+    assert price.cost(1_000_000, 0) == 0.06
+
+
+def test_exact_and_manual_rows_outrank_bare_fallback(conn):
+    upsert_all(conn, [PricingRecord("qwen/qwen4-35b-a3b", 0.06, 0.36, 0.003, 0.0)])
+    upsert_all(conn, [PricingRecord("qwen4-35b-a3b", 0, 0, 0, 0,
+                                    priority=PRIORITY_LOCAL_CONFIG)])
+    table = PricingTable.load(conn)
+    assert table.price_for("qwen4-35b-a3b").pattern == "qwen4-35b-a3b"
+
+
 def test_litellm_catalog_is_per_token_scaled():
     doc = {
         "claude-test": {

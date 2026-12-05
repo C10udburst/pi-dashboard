@@ -175,6 +175,24 @@ def name_variants(key: str) -> list[str]:
     return out
 
 
+def _bare_index(keys) -> dict[str, str]:
+    """Map `provider/model` catalogue ids onto their bare name (last segment).
+
+    Sessions may log the bare id a local gateway serves (`qwen4-35b-a3b`) while
+    catalogues key it namespaced (`qwen/qwen4-35b-a3b`); stripping only ever ran
+    in the other direction. Fewer path segments win a collision, then alpha.
+    """
+    out: dict[str, str] = {}
+    for key in keys:
+        if "/" not in key:
+            continue
+        bare = key.rsplit("/", 1)[1]
+        prev = out.get(bare)
+        if prev is None or (key.count("/"), key) < (prev.count("/"), prev):
+            out[bare] = key
+    return out
+
+
 class PricingTable:
     """Exact model ids win over fnmatch patterns; longest pattern wins next."""
 
@@ -183,6 +201,7 @@ class PricingTable:
         self.exact = exact
         self.patterns = patterns
         self.limits = limits
+        self._bare = _bare_index(exact)
         self._cache: dict[str, Price] = {}
 
     @classmethod
@@ -230,6 +249,10 @@ class PricingTable:
                 price = self.exact.get(variant)
                 if price is not None:
                     break
+        if price is None:
+            namespaced = self._bare.get(key)
+            if namespaced:
+                price = self.exact[namespaced]
         price = price or UNKNOWN_PRICE
         self._cache[key] = price
         return price
@@ -242,6 +265,11 @@ class PricingTable:
                 return int(limit)
             for variant in name_variants(key):
                 limit = self.limits.get(variant)
+                if limit:
+                    return int(limit)
+            namespaced = self._bare.get(key)
+            if namespaced:
+                limit = self.limits.get(namespaced)
                 if limit:
                     return int(limit)
         return int(fallback)
